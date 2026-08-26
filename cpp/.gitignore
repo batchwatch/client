@@ -1,0 +1,7 @@
+# C++ build/test-artefakter - byggeoutput commit'es aldrig.
+build/
+*.o
+*.a
+*.so
+run
+run_*

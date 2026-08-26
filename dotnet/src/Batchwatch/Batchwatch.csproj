@@ -1,0 +1,41 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+  </PropertyGroup>
+
+  <!-- NuGet. Ingen afhaengigheder: System.Text.Json og HttpClient ligger i
+       rammevaerket, og en klient man skal traekke pakker ind for at proeve,
+       bliver ikke proevet. -->
+  <PropertyGroup>
+    <PackageId>Batchwatch</PackageId>
+    <Version>0.1.0</Version>
+    <Authors>Andreas Graae</Authors>
+    <Description>Client for batchwatch.dev - measure queue time on LLM batch APIs without ever blocking your job.</Description>
+    <PackageTags>llm;batch;openai;anthropic;queue;latency;observability</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://batchwatch.dev</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/batchwatch/client</RepositoryUrl>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Testene skal kunne se allowlisten og Rens() uden at de bliver en
+         del af det offentlige API. -->
+    <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleToAttribute">
+      <_Parameter1>Batchwatch.Tests</_Parameter1>
+    </AssemblyAttribute>
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="../../README.md" Pack="true" PackagePath="/" />
+    <None Include="../../LICENSE" Pack="true" PackagePath="/" />
+  </ItemGroup>
+
+</Project>

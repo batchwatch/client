@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Maven-byggefil for real-world installering, NAAR klienten en dag udgives.
+  Den er IKKE noedvendig for at kompilere eller teste: suiten koerer paa den
+  noegne JDK med
+
+      javac -d out $(find . -name '*.java')
+      java -cp out dev.batchwatch.tests.RunAll
+
+  Ingen afhaengigheder - hverken til drift eller test. HTTP er java.net.http,
+  JSON er en lille hjemmerullet skriver/laeser, og testrunneren er vores egen.
+-->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <groupId>dev.batchwatch</groupId>
+    <artifactId>batchwatch-client</artifactId>
+    <version>0.1.0</version>
+    <packaging>jar</packaging>
+
+    <name>batchwatch Java client</name>
+    <description>Crowdsourced measurement of queue time on LLM batch APIs. No dependencies.</description>
+    <url>https://batchwatch.dev</url>
+
+    <licenses>
+        <license>
+            <name>MIT License</name>
+            <url>https://opensource.org/licenses/MIT</url>
+        </license>
+    </licenses>
+
+    <properties>
+        <maven.compiler.release>17</maven.compiler.release>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    </properties>
+
+    <!-- Ingen <dependencies>: klienten koerer paa den noegne JDK. -->
+
+    <build>
+        <sourceDirectory>src/main/java</sourceDirectory>
+        <testSourceDirectory>src/test/java</testSourceDirectory>
+    </build>
+</project>

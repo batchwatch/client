@@ -1,0 +1,3 @@
+# Rust build/test artefakter - byggeoutput commit'es aldrig.
+/target
+Cargo.lock

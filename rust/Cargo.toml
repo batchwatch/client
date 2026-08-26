@@ -1,0 +1,22 @@
+[package]
+name = "batchwatch"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.63"
+description = "Fail-open batchwatch client. Standard library only, no dependencies."
+license = "MIT"
+authors = ["Andreas Graae"]
+repository = "https://github.com/batchwatch/client"
+readme = "README.md"
+keywords = ["batchwatch", "llm", "batch", "observability"]
+categories = ["api-bindings"]
+
+# Kun standardbiblioteket. Ingen reqwest, ingen serde, ingen tokio - HTTP er
+# rullet i haanden over std::net::TcpStream og JSON i src/json.rs, praecis som
+# Go- og Java-klienterne holder sig til deres standardbiblioteker. Er der
+# nogensinde brug for en crate her, er noget gaaet galt: reducer til std.
+[dependencies]
+
+[lib]
+name = "batchwatch"
+path = "src/lib.rs"

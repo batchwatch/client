@@ -1,0 +1,50 @@
+{
+  "name": "batchwatch",
+  "version": "0.1.0",
+  "description": "Client for batchwatch.dev - measure queue time on LLM batch APIs without ever blocking your job",
+  "license": "MIT",
+  "author": "Andreas Graae",
+  "type": "module",
+  "types": "./dist/index.d.ts",
+  "main": "./dist/index.js",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "llm",
+    "batch",
+    "openai",
+    "anthropic",
+    "queue",
+    "latency",
+    "observability"
+  ],
+  "homepage": "https://batchwatch.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/batchwatch/client.git",
+    "directory": "clients/typescript"
+  },
+  "scripts": {
+    "test": "node --test \"test/*.test.ts\"",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "typescript": "^5.9.0"
+  }
+}

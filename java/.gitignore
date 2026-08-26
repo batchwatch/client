@@ -1,0 +1,19 @@
+# Kompileret output og byggemapper
+/out/
+/target/
+/build/
+*.class
+
+# IDE
+/.idea/
+/.vscode/
+*.iml
+/.settings/
+/.classpath
+/.project
+
+# Gradle
+/.gradle/
+
+# OS
+.DS_Store
