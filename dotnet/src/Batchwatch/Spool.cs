@@ -39,10 +39,11 @@ public sealed class Spool
     /// <summary>Default cap on the spool file: 5 MB.</summary>
     public const long DefaultMaxBytes = 5L * 1024 * 1024;
 
-    // Maalingerne afsluttes fra baggrundsopgaver, og "find enden af filen,
-    // skriv" er ikke atomart. Uden laasen taber to samtidige afslutninger
-    // den ene - set i Python-klienten, hvor tre samtidige gav to linjer.
-    private readonly object _laas = new();
+    // Measurements are completed from background tasks, and "find the end of
+    // the file, write" is not atomic. Without the lock two concurrent
+    // completions lose one of them - seen in the Python client, where three
+    // concurrent writes produced two lines.
+    private readonly object _lock = new();
 
     /// <summary>Path to the spool file.</summary>
     public string Path { get; }
@@ -73,40 +74,39 @@ public sealed class Spool
     {
         try
         {
-            lock (_laas)
+            lock (_lock)
             {
-                var fil = new FileInfo(Path);
-                if (fil.Exists && fil.Length >= MaxBytes)
+                var file = new FileInfo(Path);
+                if (file.Exists && file.Length >= MaxBytes)
                 {
                     return false;
                 }
 
-                var mappe = System.IO.Path.GetDirectoryName(Path);
-                if (!string.IsNullOrEmpty(mappe) && !Directory.Exists(mappe))
+                var dir = System.IO.Path.GetDirectoryName(Path);
+                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
                 {
-                    Directory.CreateDirectory(mappe);
+                    Directory.CreateDirectory(dir);
                 }
 
-                var linje = JsonSerializer.Serialize(record, JsonOpts.Default);
+                var line = JsonSerializer.Serialize(record, JsonOpts.Default);
                 using var s = new FileStream(Path, FileMode.OpenOrCreate,
                                              FileAccess.ReadWrite, FileShare.Read);
-                var foran = string.Empty;
+                var prefix = string.Empty;
                 if (s.Length > 0)
                 {
-                    // Slutter filen midt i en linje efter et nedbrud, maa
-                    // den naeste maaling ikke limes fast paa den - saa
-                    // taber vi ikke bare den halve linje, men ogsaa den
-                    // hele.
+                    // If the file ends mid-line after a crash, the next
+                    // measurement must not be glued onto it - otherwise we
+                    // lose not just the half line but the whole one too.
                     s.Seek(-1, SeekOrigin.End);
                     if (s.ReadByte() != '\n')
                     {
-                        foran = "\n";
+                        prefix = "\n";
                     }
                 }
                 s.Seek(0, SeekOrigin.End);
-                var bytes = Encoding.UTF8.GetBytes(foran + linje + "\n");
-                // EEN skrivning: deles den op, kan en anden skriver komme
-                // imellem de to halvdele.
+                var bytes = Encoding.UTF8.GetBytes(prefix + line + "\n");
+                // ONE write: if it is split, another writer can slip in
+                // between the two halves.
                 s.Write(bytes, 0, bytes.Length);
                 return true;
             }
@@ -127,26 +127,26 @@ public sealed class Spool
     {
         try
         {
-            lock (_laas)
+            lock (_lock)
             {
-                var linjer = new List<string>();
-                linjer.AddRange(Laes(Pending));
-                linjer.AddRange(Laes(Path));
-                if (linjer.Count == 0)
+                var lines = new List<string>();
+                lines.AddRange(ReadLines(Pending));
+                lines.AddRange(ReadLines(Path));
+                if (lines.Count == 0)
                 {
                     return Array.Empty<string>();
                 }
 
-                // Raekkefoelgen er med vilje: skriv pending FOER kilden
-                // fjernes. Et nedbrud midt imellem skal give dubletter,
-                // ikke tab - en dublet kan ses og filtreres fra, en tabt
-                // maaling findes ikke.
-                Skriv(Pending, linjer);
+                // The order is deliberate: write pending BEFORE the source is
+                // removed. A crash in between must produce duplicates, not
+                // loss - a duplicate can be seen and filtered out, a lost
+                // measurement does not exist.
+                WriteLines(Pending, lines);
                 if (File.Exists(Path))
                 {
                     File.Delete(Path);
                 }
-                return linjer;
+                return lines;
             }
         }
         catch (Exception e)
@@ -161,11 +161,11 @@ public sealed class Spool
     {
         try
         {
-            lock (_laas)
+            lock (_lock)
             {
                 if (remaining.Count > 0)
                 {
-                    Skriv(Pending, remaining);
+                    WriteLines(Pending, remaining);
                 }
                 else if (File.Exists(Pending))
                 {
@@ -184,9 +184,9 @@ public sealed class Spool
     {
         try
         {
-            lock (_laas)
+            lock (_lock)
             {
-                return Laes(Pending).Count + Laes(Path).Count;
+                return ReadLines(Pending).Count + ReadLines(Path).Count;
             }
         }
         catch (Exception e)
@@ -196,36 +196,36 @@ public sealed class Spool
         }
     }
 
-    private static List<string> Laes(string sti)
+    private static List<string> ReadLines(string path)
     {
-        var ud = new List<string>();
-        if (!File.Exists(sti))
+        var result = new List<string>();
+        if (!File.Exists(path))
         {
-            return ud;
+            return result;
         }
 
-        foreach (var linje in File.ReadAllLines(sti, Encoding.UTF8))
+        foreach (var line in File.ReadAllLines(path, Encoding.UTF8))
         {
-            if (string.IsNullOrWhiteSpace(linje))
+            if (string.IsNullOrWhiteSpace(line))
             {
                 continue;
             }
-            if (!ErGyldigJson(linje))
+            if (!IsValidJson(line))
             {
-                // En halvskreven linje efter et nedbrud. Spring den over i
-                // stedet for at tabe resten af filen.
+                // A half-written line after a crash. Skip it rather than
+                // losing the rest of the file.
                 continue;
             }
-            ud.Add(linje);
+            result.Add(line);
         }
-        return ud;
+        return result;
     }
 
-    private static bool ErGyldigJson(string linje)
+    private static bool IsValidJson(string line)
     {
         try
         {
-            using var d = JsonDocument.Parse(linje);
+            using var d = JsonDocument.Parse(line);
             return true;
         }
         catch (JsonException)
@@ -234,23 +234,23 @@ public sealed class Spool
         }
     }
 
-    private static void Skriv(string sti, IReadOnlyList<string> linjer)
+    private static void WriteLines(string path, IReadOnlyList<string> lines)
     {
         var sb = new StringBuilder();
-        foreach (var l in linjer)
+        foreach (var l in lines)
         {
             sb.Append(l).Append('\n');
         }
-        File.WriteAllText(sti, sb.ToString(), new UTF8Encoding(false));
+        File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
     }
 }
 
 internal static class JsonOpts
 {
     /// <summary>
-    /// Null skal MED i JSON'en. Det er hele pointen med output_tokens:
-    /// fravaer er et svar, og serveren behandler "ved det ikke" anderledes
-    /// end nul.
+    /// Null MUST stay in the JSON. That is the whole point of output_tokens:
+    /// absence is an answer, and the server treats "do not know" differently
+    /// from zero.
     /// </summary>
     public static readonly JsonSerializerOptions Default = new()
     {

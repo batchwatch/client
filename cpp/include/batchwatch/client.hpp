@@ -38,6 +38,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -192,6 +193,35 @@ private:
 
 class Tracking;
 
+// Det raad vi gav for en model, gemt til den senere afslutning (#101). En
+// manglende frist/percentil er `has_*=false` og haeftes ikke paa (regel #30).
+struct Raad {
+    bool acted_verdict = false;
+    bool has_deadline = false;
+    double deadline_s = 0.0;
+    bool has_p50 = false;
+    double quoted_p50_s = 0.0;
+    bool has_p90 = false;
+    double quoted_p90_s = 0.0;
+
+    // De felter der maa haeftes paa en afslutning: kun de satte, aldrig et
+    // opfundet nul.
+    json::Pairs udfaldsfelter() const {
+        json::Pairs ud;
+        ud.emplace_back("acted_verdict", json::Value::boolean(acted_verdict));
+        if (has_deadline) {
+            ud.emplace_back("deadline_s", json::Value::real(deadline_s));
+        }
+        if (has_p50) {
+            ud.emplace_back("quoted_p50_s", json::Value::real(quoted_p50_s));
+        }
+        if (has_p90) {
+            ud.emplace_back("quoted_p90_s", json::Value::real(quoted_p90_s));
+        }
+        return ud;
+    }
+};
+
 // Klienten. Hver afsendelse er ikke-blokerende og fejler aabent. Lev den som en
 // `shared_ptr<Batchwatch>` (via `create`), saa baggrundstraadene kan holde den
 // i live.
@@ -262,6 +292,15 @@ private:
     // Gem en FAERDIG maaling der ikke kunne afleveres.
     void spool_measurement(const Record& krop);
 
+    // Gem det raad vi lige gav for DENNE model (#101). Kun tal og vores egen
+    // beslutning ender her - intet brugerdata.
+    void husk_raad(const std::string& model, bool acted_verdict,
+                   const Advice& a, const json::Value& svar);
+
+    // Det seneste raad for en model. `found` fortaeller om der var et. Bruges af
+    // Tracking naar en maaling afsluttes.
+    Raad hent_raad(const std::string& model, bool& found);
+
     void log(const std::string& msg) const { if (logger_) logger_(msg); }
 
     std::string token_;
@@ -279,6 +318,13 @@ private:
     std::mutex spool_last_lock_;
     double spool_last_ = 0.0;
     bool spool_last_set_ = false;
+
+    // Sidste raad pr. model (#101). Naar should_batch svarer, gemmer vi her hvad
+    // vi anbefalede + de citerede percentiler, saa den NAESTE afslutning for
+    // samme model kan haefte dem paa. Korrelationen er en dokumenteret
+    // tilnaermelse: seneste-raad-pr-model, ikke pr-job.
+    std::mutex raad_lock_;
+    std::map<std::string, Raad> raad_;
 };
 
 // Delt tilstand for een maaling i luften. `id`'et fra start-kaldet landes af

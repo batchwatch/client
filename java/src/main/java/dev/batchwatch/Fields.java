@@ -43,13 +43,76 @@ final class Fields {
 
     /**
      * Feltnavne der maa forlade maskinen. Alt andet findes ikke i kroppen.
-     * Testen TestNoContent holder listen fast. Samme tolv felter som Python-,
+     * Testen TestNoContent holder listen fast. Samme felter som Python-,
      * Ruby-, PHP-, TypeScript- og .NET-klienterne.
+     *
+     * <p>De fire sidste (acted_verdict, deadline_s, quoted_p50_s, quoted_p90_s)
+     * er udfaldsmaalingen (#101): raadet vi selv gav, haeftet paa den senere
+     * afslutning saa SERVEREN kan sammenholde sin egen maalte varighed med hvad
+     * vi lovede. Alt er tal og en beslutning vi selv traf - ingen ny PII.
      */
     static final Set<String> TILLADTE_FELTER = Set.of(
             "provider", "model", "mode", "endpoint", "requests",
             "input_tokens", "output_tokens", "started_at", "ended_at",
-            "status", "ttfb_ms", "source");
+            "status", "ttfb_ms", "source",
+            "acted_verdict", "deadline_s", "quoted_p50_s", "quoted_p90_s");
+
+    /**
+     * Oversaet et max_wait til sekunder, eller null hvis vi ikke kan tyde det.
+     *
+     * <p>Kalderen skriver typisk "15m", "1h", "30s" eller "2d" - samme sprog som
+     * /v1/should-i-batch selv tager imod. Et blankt tal laeses som sekunder. Kan
+     * vi ikke tyde det, sender vi hellere null end et gaet (regel #30).
+     */
+    static Double sekunder(String maxWait) {
+        if (maxWait == null) {
+            return null;
+        }
+        String s = maxWait.trim().toLowerCase();
+        if (s.isEmpty()) {
+            return null;
+        }
+        char enhed = s.charAt(s.length() - 1);
+        double mult;
+        String tal;
+        switch (enhed) {
+            case 's' -> { mult = 1; tal = s.substring(0, s.length() - 1); }
+            case 'm' -> { mult = 60; tal = s.substring(0, s.length() - 1); }
+            case 'h' -> { mult = 3600; tal = s.substring(0, s.length() - 1); }
+            case 'd' -> { mult = 86400; tal = s.substring(0, s.length() - 1); }
+            default -> { mult = 1; tal = s; }
+        }
+        try {
+            return Double.parseDouble(tal.trim()) * mult;
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    /**
+     * De felter fra et gemt raad der maa haeftes paa en afslutning (#101).
+     *
+     * <p>Kun ikke-null vaerdier kommer med: mangler en percentil eller en frist,
+     * UDELADES feltet helt - vi opfinder ikke et nul (regel #30). Uden raad
+     * overhovedet er resultatet en tom map, saa ingenting haeftes paa.
+     */
+    static Map<String, Object> udfaldsfelter(Raad raad) {
+        Map<String, Object> ud = new LinkedHashMap<>();
+        if (raad == null) {
+            return ud;
+        }
+        ud.put("acted_verdict", raad.actedVerdict());
+        if (raad.deadlineS() != null) {
+            ud.put("deadline_s", raad.deadlineS());
+        }
+        if (raad.quotedP50S() != null) {
+            ud.put("quoted_p50_s", raad.quotedP50S());
+        }
+        if (raad.quotedP90S() != null) {
+            ud.put("quoted_p90_s", raad.quotedP90S());
+        }
+        return ud;
+    }
 
     /**
      * Fjern alt der ikke staar paa tilladelseslisten.

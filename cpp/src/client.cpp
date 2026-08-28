@@ -225,17 +225,75 @@ bool Batchwatch::should_batch(const std::string& model, const Advice& a) {
     if (r.is_null()) {
         return fallback;
     }
+    bool svar = fallback;
     const json::Value* verdict = r.get("verdict");
     if (verdict && verdict->as_str()) {
         const std::string& v = *verdict->as_str();
         if (v == "run_batch") {
-            return true;
-        }
-        if (v == "run_sync" || v == "batch_at") {
-            return false;
+            svar = true;
+        } else if (v == "run_sync" || v == "batch_at") {
+            svar = false;
         }
     }
-    return fallback;
+    husk_raad(model, svar, a, r);
+    return svar;
+}
+
+namespace {
+// Laes et numerisk felt fra serverens svar som double. Returnerer true + saetter
+// `out` hvis feltet findes og er et tal (Int eller Float); ellers false, saa en
+// manglende percentil udelades i stedet for at opfinde et nul (regel #30).
+bool read_number(const json::Value& svar, const char* navn, double& out) {
+    const json::Value* v = svar.get(navn);
+    if (!v) {
+        return false;
+    }
+    if (v->type() == json::Type::Float) {
+        out = v->as_double();
+        return true;
+    }
+    std::int64_t n = 0;
+    if (v->type() == json::Type::Int && v->as_i64(n)) {
+        out = static_cast<double>(n);
+        return true;
+    }
+    return false;
+}
+}  // namespace
+
+void Batchwatch::husk_raad(const std::string& model, bool acted_verdict,
+                           const Advice& a, const json::Value& svar) {
+    Raad r;
+    r.acted_verdict = acted_verdict;
+    if (a.max_wait_set_) {
+        double sek = 0.0;
+        if (fields::sekunder(a.max_wait_, sek)) {
+            r.has_deadline = true;
+            r.deadline_s = sek;
+        }
+    }
+    double p = 0.0;
+    if (read_number(svar, "p50_s", p)) {
+        r.has_p50 = true;
+        r.quoted_p50_s = p;
+    }
+    if (read_number(svar, "p90_s", p)) {
+        r.has_p90 = true;
+        r.quoted_p90_s = p;
+    }
+    std::lock_guard<std::mutex> g(raad_lock_);
+    raad_[model] = r;
+}
+
+Raad Batchwatch::hent_raad(const std::string& model, bool& found) {
+    std::lock_guard<std::mutex> g(raad_lock_);
+    auto it = raad_.find(model);
+    if (it == raad_.end()) {
+        found = false;
+        return Raad();
+    }
+    found = true;
+    return it->second;
 }
 
 std::shared_ptr<Tracking> Batchwatch::track(const std::string& model,
@@ -431,6 +489,19 @@ void Tracking::done(const DoneOpts& opts) {
     json::Pairs krop = krop_;
     std::shared_ptr<TrackShared> shared = shared_;
 
+    // Udfaldsmaalingen (#101): det seneste raad for DENNE model, haeftet paa
+    // afslutningen. Intet raad -> tomt -> felterne udelades helt.
+    std::string model;
+    for (const auto& kv : krop) {
+        if (kv.first == "model" && kv.second.as_str()) {
+            model = *kv.second.as_str();
+            break;
+        }
+    }
+    bool har_raad = false;
+    Raad raad = bw_->hent_raad(model, har_raad);
+    json::Pairs raad_felter = har_raad ? raad.udfaldsfelter() : json::Pairs();
+
     bw_->background([=](std::shared_ptr<Batchwatch> bw) {
         // Vent kort paa at id'et lander fra start-kaldet.
         {
@@ -459,6 +530,9 @@ void Tracking::done(const DoneOpts& opts) {
         full.emplace_back("started_at", json::Value::str(fields::iso(t0)));
         full.emplace_back("ended_at", json::Value::str(fields::iso(end)));
         full.emplace_back("ttfb_ms", ttfb_ms.to_json());
+        for (const auto& kv : raad_felter) {
+            full.emplace_back(kv.first, kv.second);
+        }
         json::Pairs full_clean = fields::rens(std::move(full));
 
         if (have_id) {
@@ -467,6 +541,9 @@ void Tracking::done(const DoneOpts& opts) {
             patch.emplace_back("output_tokens", output_tokens.to_json());
             patch.emplace_back("ttfb_ms", ttfb_ms.to_json());
             patch.emplace_back("ended_at", json::Value::str(fields::iso(end)));
+            for (const auto& kv : raad_felter) {
+                patch.emplace_back(kv.first, kv.second);
+            }
             json::Pairs patch_clean = fields::rens(std::move(patch));
             json::Value patch_body = json::Value::object(patch_clean);
             bool ok = false;

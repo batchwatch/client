@@ -19,7 +19,8 @@ public final class RunAll {
         List<Harness> suiter = List.of(
                 TestFailOpen.suite(),
                 TestNoContent.suite(),
-                TestSpool.suite());
+                TestSpool.suite(),
+                TestVerdictAccuracy.suite());
 
         int fejlet = 0;
         int bestaaet = 0;

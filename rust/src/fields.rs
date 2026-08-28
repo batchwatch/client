@@ -28,9 +28,14 @@ pub const MAX_BATCH: usize = 500;
 pub const MAX_BYTES: u64 = 5 * 1024 * 1024;
 
 /// Feltnavne der maa forlade maskinen. Alt andet findes ikke i kroppen.
-/// Testen `no_content.rs` holder listen fast. Samme tolv felter som Python-,
+/// Testen `no_content.rs` holder listen fast. Samme felter som Python-,
 /// Go-, Java-, TypeScript-, Ruby-, PHP- og .NET-klienterne.
-pub const ALLOWED_FIELDS: [&str; 12] = [
+///
+/// De fire sidste (acted_verdict, deadline_s, quoted_p50_s, quoted_p90_s) er
+/// udfaldsmaalingen (#101): raadet vi selv gav, haeftet paa den senere
+/// afslutning saa SERVEREN kan sammenholde sin egen maalte varighed med hvad
+/// vi lovede. Alt er tal og en beslutning vi selv traf - ingen ny PII.
+pub const ALLOWED_FIELDS: [&str; 16] = [
     "provider",
     "model",
     "mode",
@@ -43,7 +48,32 @@ pub const ALLOWED_FIELDS: [&str; 12] = [
     "status",
     "ttfb_ms",
     "source",
+    "acted_verdict",
+    "deadline_s",
+    "quoted_p50_s",
+    "quoted_p90_s",
 ];
+
+/// Oversaet et max_wait til sekunder, eller `None` hvis vi ikke kan tyde det.
+///
+/// Kalderen skriver typisk "15m", "1h", "30s" eller "2d" - samme sprog som
+/// `/v1/should-i-batch` selv tager imod. Et blankt tal laeses som sekunder.
+/// Kan vi ikke tyde det, sender vi hellere `None` end et gaet (regel #30).
+pub fn sekunder(max_wait: &str) -> Option<f64> {
+    let s = max_wait.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    let sidste = s.chars().last().unwrap();
+    let (tal, mult) = match sidste {
+        's' => (&s[..s.len() - 1], 1.0),
+        'm' => (&s[..s.len() - 1], 60.0),
+        'h' => (&s[..s.len() - 1], 3600.0),
+        'd' => (&s[..s.len() - 1], 86400.0),
+        _ => (s.as_str(), 1.0),
+    };
+    tal.trim().parse::<f64>().ok().map(|n| n * mult)
+}
 
 /// Er `name` paa tilladelseslisten?
 pub fn is_allowed(name: &str) -> bool {

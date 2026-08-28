@@ -35,12 +35,25 @@ constexpr std::size_t MAX_BATCH = 500;
 constexpr std::uint64_t MAX_BYTES = 5ULL * 1024 * 1024;
 
 // Feltnavne der maa forlade maskinen. Alt andet findes ikke i kroppen. Testen
-// no_content pinner listen fast. Samme tolv felter som Python-, Go-, Rust-,
-// Java-, TypeScript- og .NET-klienterne.
-extern const char* const ALLOWED_FIELDS[12];
+// no_content pinner listen fast. Samme felter som Python-, Go-, Rust-, Java-,
+// TypeScript- og .NET-klienterne.
+//
+// De fire sidste (acted_verdict, deadline_s, quoted_p50_s, quoted_p90_s) er
+// udfaldsmaalingen (#101): raadet vi selv gav, haeftet paa den senere afslutning
+// saa SERVEREN kan sammenholde sin egen maalte varighed med hvad vi lovede. Alt
+// er tal og en beslutning vi selv traf - ingen ny PII.
+extern const char* const ALLOWED_FIELDS[16];
 
 // Er `name` paa tilladelseslisten?
 bool is_allowed(const std::string& name);
+
+// Oversaet et max_wait til sekunder. Returnerer true + saetter `out` hvis vi kan
+// tyde det; false hvis ikke (og saa haefter kalderen ingen deadline_s paa).
+//
+// Kalderen skriver typisk "15m", "1h", "30s" eller "2d" - samme sprog som
+// /v1/should-i-batch selv tager imod. Et blankt tal laeses som sekunder. Kan vi
+// ikke tyde det, siger vi false hellere end at gaette (regel #30).
+bool sekunder(const std::string& max_wait, double& out);
 
 // Fjern alt der ikke staar paa tilladelseslisten.
 //

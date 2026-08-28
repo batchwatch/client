@@ -83,6 +83,13 @@ public final class Client {
     private volatile double spoolSidst = 0.0;
     private final Object spoolLaas = new Object();
 
+    // Sidste raad pr. model (#101). Naar shouldBatch svarer, gemmer vi her hvad
+    // vi anbefalede + de citerede percentiler, saa den NAESTE afslutning for
+    // samme model kan haefte dem paa. Korrelationen er en dokumenteret
+    // tilnaermelse: seneste-raad-pr-model, ikke pr-job.
+    private final java.util.concurrent.ConcurrentHashMap<String, Raad> raadCache =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
     // java.net.http.HttpClient er traadssikker og deles paa tvaers af kald.
     // connectTimeout daekker opkoblingen; HttpRequest.timeout daekker hele
     // udvekslingen (inkl. laesning). Sammen holder de en black-hole-server der
@@ -400,13 +407,43 @@ public final class Client {
             return deflt;
         }
         Object v = r.get("verdict");
+        boolean svar;
         if ("run_batch".equals(v)) {
-            return true;
+            svar = true;
+        } else if ("run_sync".equals(v) || "batch_at".equals(v)) {
+            svar = false;
+        } else {
+            svar = deflt;
         }
-        if ("run_sync".equals(v) || "batch_at".equals(v)) {
-            return false;
-        }
-        return deflt;
+        huskRaad(model, svar, maxWait, r);
+        return svar;
+    }
+
+    /**
+     * Gem det raad vi lige gav for DENNE model (#101). Kun tal og vores egen
+     * beslutning ender her - intet brugerdata. De citerede percentiler tages
+     * fra serverens svar; mangler et af dem, gemmer vi null og haefter det
+     * simpelthen ikke paa (regel #30: intet opfundet 0).
+     */
+    private void huskRaad(String model, boolean actedVerdict, String maxWait, Map<String, Object> svar) {
+        raadCache.put(model, new Raad(
+                actedVerdict,
+                Fields.sekunder(maxWait),
+                talEllerNull(svar.get("p50_s")),
+                talEllerNull(svar.get("p90_s"))));
+    }
+
+    private static Double talEllerNull(Object v) {
+        return (v instanceof Number n) ? n.doubleValue() : null;
+    }
+
+    /**
+     * Det seneste raad for en model, eller null. Tilnaermelsen er
+     * seneste-raad-pr-model: det nyeste shouldBatch haefter paa den naeste
+     * afslutning af samme model.
+     */
+    Raad hentRaad(String model) {
+        return raadCache.get(model);
     }
 
     /** shouldBatch med default=false (koer synkront ved tvivl). */

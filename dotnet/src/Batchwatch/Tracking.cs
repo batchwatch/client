@@ -19,18 +19,18 @@ namespace Batchwatch;
 public sealed class Tracking : IDisposable
 {
     private readonly BatchwatchClient _bw;
-    private readonly Dictionary<string, object?> _krop;
+    private readonly Dictionary<string, object?> _body;
     private readonly DateTimeOffset _t0 = DateTimeOffset.UtcNow;
-    private readonly Task<string?> _startet;
+    private readonly Task<string?> _started;
     private long? _inputTokens;
-    private int _afsluttet;
+    private int _finished;
 
     internal Tracking(BatchwatchClient bw, string model, string provider, string mode,
                       int requests, long? inputTokens, string? endpoint)
     {
         _bw = bw;
         _inputTokens = inputTokens;
-        _krop = new Dictionary<string, object?>(StringComparer.Ordinal)
+        _body = new Dictionary<string, object?>(StringComparer.Ordinal)
         {
             ["provider"] = provider,
             ["model"] = model,
@@ -41,27 +41,27 @@ public sealed class Tracking : IDisposable
 
         if (!bw.Enabled)
         {
-            _startet = Task.FromResult<string?>(null);
+            _started = Task.FromResult<string?>(null);
             return;
         }
 
-        var start = new Dictionary<string, object?>(_krop, StringComparer.Ordinal)
+        var start = new Dictionary<string, object?>(_body, StringComparer.Ordinal)
         {
             ["input_tokens"] = inputTokens,
             ["started_at"] = JsonOpts.Iso(_t0),
         };
-        _startet = StartAsync(BatchwatchClient.Rens(start));
-        // Registrer den, saa FlushAsync ogsaa venter paa start-kaldet.
-        bw.Baggrund(async () => await _startet.ConfigureAwait(false));
+        _started = StartAsync(BatchwatchClient.Scrub(start));
+        // Register it so FlushAsync also waits for the start call.
+        bw.Background(async () => await _started.ConfigureAwait(false));
     }
 
-    private async Task<string?> StartAsync(Dictionary<string, object?> krop)
+    private async Task<string?> StartAsync(Dictionary<string, object?> body)
     {
         try
         {
-            using var r = await _bw.KaldAsync("/v1/calls", HttpMethod.Post,
-                JsonSerializer.Serialize(krop, JsonOpts.Default)).ConfigureAwait(false);
-            await _bw.MaaskeToemSpoolAsync().ConfigureAwait(false);
+            using var r = await _bw.CallAsync("/v1/calls", HttpMethod.Post,
+                JsonSerializer.Serialize(body, JsonOpts.Default)).ConfigureAwait(false);
+            await _bw.MaybeDrainSpoolAsync().ConfigureAwait(false);
             if (r is not null && r.RootElement.TryGetProperty("id", out var id))
             {
                 return id.GetString();
@@ -93,65 +93,81 @@ public sealed class Tracking : IDisposable
     public void Done(long? outputTokens = null, string status = "completed",
                      int? ttfbMs = null)
     {
-        if (Interlocked.Exchange(ref _afsluttet, 1) == 1)
+        if (Interlocked.Exchange(ref _finished, 1) == 1)
         {
             return;
         }
 
-        var slut = DateTimeOffset.UtcNow;
-        var fuld = new Dictionary<string, object?>(_krop, StringComparer.Ordinal)
+        var end = DateTimeOffset.UtcNow;
+
+        /* The verdict-accuracy measurement (#101): the latest advice for THIS
+         * model, attached to the completion. No advice -> empty -> the fields
+         * are dropped entirely. */
+        var model = _body.TryGetValue("model", out var m) ? m as string : null;
+        var advice = model is not null ? _bw.GetAdvice(model)?.OutcomeFields() : null;
+        advice ??= new Dictionary<string, object?>(StringComparer.Ordinal);
+
+        var full = new Dictionary<string, object?>(_body, StringComparer.Ordinal)
         {
             ["input_tokens"] = _inputTokens,
             ["output_tokens"] = outputTokens,
             ["status"] = status,
             ["ttfb_ms"] = ttfbMs,
             ["started_at"] = JsonOpts.Iso(_t0),
-            ["ended_at"] = JsonOpts.Iso(slut),
+            ["ended_at"] = JsonOpts.Iso(end),
         };
-        var renset = BatchwatchClient.Rens(fuld);
-
-        _bw.Baggrund(async () =>
+        foreach (var kv in advice)
         {
-            var id = await _startet.ConfigureAwait(false);
+            full[kv.Key] = kv.Value;
+        }
+        var scrubbed = BatchwatchClient.Scrub(full);
+
+        _bw.Background(async () =>
+        {
+            var id = await _started.ConfigureAwait(false);
             if (id is not null)
             {
-                var patch = BatchwatchClient.Rens(new Dictionary<string, object?>(StringComparer.Ordinal)
+                var patchDict = new Dictionary<string, object?>(StringComparer.Ordinal)
                 {
                     ["status"] = status,
                     ["output_tokens"] = outputTokens,
                     ["ttfb_ms"] = ttfbMs,
-                    ["ended_at"] = JsonOpts.Iso(slut),
-                });
+                    ["ended_at"] = JsonOpts.Iso(end),
+                };
+                foreach (var kv in advice)
+                {
+                    patchDict[kv.Key] = kv.Value;
+                }
+                var patch = BatchwatchClient.Scrub(patchDict);
                 try
                 {
-                    using var svar = await _bw.KaldAsync("/v1/calls/" + id, new HttpMethod("PATCH"),
+                    using var response = await _bw.CallAsync("/v1/calls/" + id, new HttpMethod("PATCH"),
                         JsonSerializer.Serialize(patch, JsonOpts.Default)).ConfigureAwait(false);
                     return;
                 }
                 catch (Exception e)
                 {
-                    /* Serveren har allerede starten. En spoolet
-                     * genindsendelse kan derfor give en dublet hvis
-                     * PATCH'en naaede frem alligevel - valgt med vilje: en
-                     * dublet kan ses i datasaettet, en tabt maaling kan
-                     * ikke. */
+                    /* The server already has the start. A spooled resend can
+                     * therefore produce a duplicate if the PATCH did reach the
+                     * server after all - chosen on purpose: a duplicate can be
+                     * seen in the dataset, a lost measurement cannot. */
                     _bw.OnError(e);
-                    _bw.SpoolMaaling(renset);
+                    _bw.SpoolMeasurement(scrubbed);
                     return;
                 }
             }
 
-            // Start-kaldet naaede aldrig frem. Send hele maalingen paa een
-            // gang i stedet for at tabe den.
+            // The start call never reached the server. Send the whole
+            // measurement in one go rather than losing it.
             try
             {
-                using var svar = await _bw.KaldAsync("/v1/calls/complete", HttpMethod.Post,
-                    JsonSerializer.Serialize(renset, JsonOpts.Default)).ConfigureAwait(false);
+                using var response = await _bw.CallAsync("/v1/calls/complete", HttpMethod.Post,
+                    JsonSerializer.Serialize(scrubbed, JsonOpts.Default)).ConfigureAwait(false);
             }
             catch (Exception e)
             {
                 _bw.OnError(e);
-                _bw.SpoolMaaling(renset);
+                _bw.SpoolMeasurement(scrubbed);
             }
         });
     }

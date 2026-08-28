@@ -2,6 +2,7 @@
 // fields.hpp for hvorfor det hele bor i eet modul.
 #include "batchwatch/fields.hpp"
 
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -12,10 +13,11 @@ namespace fields {
 
 const char* const VERSION = "0.1.0";
 
-const char* const ALLOWED_FIELDS[12] = {
-    "provider",   "model",         "mode",       "endpoint",
+const char* const ALLOWED_FIELDS[16] = {
+    "provider",   "model",         "mode",          "endpoint",
     "requests",   "input_tokens",  "output_tokens", "started_at",
-    "ended_at",   "status",        "ttfb_ms",    "source",
+    "ended_at",   "status",        "ttfb_ms",       "source",
+    "acted_verdict", "deadline_s",  "quoted_p50_s",  "quoted_p90_s",
 };
 
 bool is_allowed(const std::string& name) {
@@ -25,6 +27,48 @@ bool is_allowed(const std::string& name) {
         }
     }
     return false;
+}
+
+bool sekunder(const std::string& max_wait, double& out) {
+    // Trim + lowercase.
+    std::string s;
+    s.reserve(max_wait.size());
+    for (char c : max_wait) {
+        s.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+    std::size_t b = s.find_first_not_of(" \t\r\n");
+    std::size_t e = s.find_last_not_of(" \t\r\n");
+    if (b == std::string::npos) {
+        return false;
+    }
+    s = s.substr(b, e - b + 1);
+    if (s.empty()) {
+        return false;
+    }
+
+    double mult = 1.0;
+    std::string tal = s;
+    switch (s.back()) {
+        case 's': mult = 1.0;     tal = s.substr(0, s.size() - 1); break;
+        case 'm': mult = 60.0;    tal = s.substr(0, s.size() - 1); break;
+        case 'h': mult = 3600.0;  tal = s.substr(0, s.size() - 1); break;
+        case 'd': mult = 86400.0; tal = s.substr(0, s.size() - 1); break;
+        default:  mult = 1.0;     tal = s;                          break;
+    }
+    if (tal.empty()) {
+        return false;
+    }
+    try {
+        std::size_t brugt = 0;
+        double n = std::stod(tal, &brugt);
+        if (brugt != tal.size()) {
+            return false;  // efterfoelgende skrald -> uforstaaeligt
+        }
+        out = n * mult;
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 json::Pairs rens(json::Pairs krop) {

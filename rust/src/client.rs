@@ -136,6 +136,41 @@ pub struct Batchwatch {
     threads: Mutex<Vec<JoinHandle<()>>>,
     // Sidste selv-toemning af spoolen (monoton). Guarder een-pr-minut.
     spool_last: Mutex<Option<Instant>>,
+    // Sidste raad pr. model (#101). Naar should_batch svarer, gemmer vi her
+    // hvad vi anbefalede + de citerede percentiler, saa den NAESTE afslutning
+    // for samme model kan haefte dem paa. Korrelationen er en dokumenteret
+    // tilnaermelse: seneste-raad-pr-model, ikke pr-job.
+    raad: Mutex<std::collections::HashMap<String, Raad>>,
+}
+
+/// Det raad vi gav for en model, gemt til den senere afslutning (#101).
+#[derive(Clone)]
+struct Raad {
+    acted_verdict: bool,
+    /// max_wait kalderen spurgte om, i sekunder. `None` hvis vi ikke kunne tyde det.
+    deadline_s: Option<f64>,
+    quoted_p50_s: Option<f64>,
+    quoted_p90_s: Option<f64>,
+}
+
+impl Raad {
+    /// De felter der maa haeftes paa en afslutning (#101). Kun ikke-`None`
+    /// vaerdier kommer med: mangler en percentil eller en frist, UDELADES
+    /// feltet helt - vi opfinder ikke et nul (regel #30).
+    fn udfaldsfelter(&self) -> Vec<(String, Value)> {
+        let mut ud: Vec<(String, Value)> =
+            vec![("acted_verdict".to_string(), Value::Bool(self.acted_verdict))];
+        if let Some(v) = self.deadline_s {
+            ud.push(("deadline_s".to_string(), Value::Float(v)));
+        }
+        if let Some(v) = self.quoted_p50_s {
+            ud.push(("quoted_p50_s".to_string(), Value::Float(v)));
+        }
+        if let Some(v) = self.quoted_p90_s {
+            ud.push(("quoted_p90_s".to_string(), Value::Float(v)));
+        }
+        ud
+    }
 }
 
 impl Batchwatch {
@@ -193,6 +228,7 @@ impl Batchwatch {
             spool,
             threads: Mutex::new(Vec::new()),
             spool_last: Mutex::new(None),
+            raad: Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -351,12 +387,39 @@ impl Batchwatch {
         let fallback = a.fallback;
         match self.advice(model, &a) {
             None => fallback,
-            Some(r) => match r.get("verdict").and_then(|v| v.as_str()) {
-                Some("run_batch") => true,
-                Some("run_sync") | Some("batch_at") => false,
-                _ => fallback,
-            },
+            Some(r) => {
+                let svar = match r.get("verdict").and_then(|v| v.as_str()) {
+                    Some("run_batch") => true,
+                    Some("run_sync") | Some("batch_at") => false,
+                    _ => fallback,
+                };
+                self.husk_raad(model, svar, a.max_wait.as_deref(), &r);
+                svar
+            }
         }
+    }
+
+    /// Gem det raad vi lige gav for DENNE model (#101). Kun tal og vores egen
+    /// beslutning ender her - intet brugerdata. De citerede percentiler tages
+    /// fra serverens svar; mangler et af dem, gemmer vi `None` og haefter det
+    /// simpelthen ikke paa (regel #30: intet opfundet 0).
+    fn husk_raad(&self, model: &str, acted_verdict: bool, max_wait: Option<&str>, svar: &Value) {
+        let raad = Raad {
+            acted_verdict,
+            deadline_s: max_wait.and_then(fields::sekunder),
+            quoted_p50_s: svar.get("p50_s").and_then(|v| v.as_f64()),
+            quoted_p90_s: svar.get("p90_s").and_then(|v| v.as_f64()),
+        };
+        let mut guard = self.raad.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(model.to_string(), raad);
+    }
+
+    /// Det seneste raad for en model, eller `None`. Tilnaermelsen er
+    /// seneste-raad-pr-model: det nyeste should_batch haefter paa den naeste
+    /// afslutning af samme model.
+    fn hent_raad(&self, model: &str) -> Option<Raad> {
+        let guard = self.raad.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(model).cloned()
     }
 
     // ----------------------------------------------------------- maaling
@@ -725,6 +788,20 @@ impl Tracking {
         let krop = self.krop.clone();
         let shared = Arc::clone(&self.shared);
 
+        // Udfaldsmaalingen (#101): det seneste raad for DENNE model, haeftet
+        // paa afslutningen. Intet raad -> tomt -> felterne udelades helt.
+        let model = krop
+            .iter()
+            .find(|(k, _)| k == "model")
+            .and_then(|(_, v)| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let raad_felter: Vec<(String, Value)> = self
+            .bw
+            .hent_raad(&model)
+            .map(|r| r.udfaldsfelter())
+            .unwrap_or_default();
+
         self.bw.background(move |bw| {
             // Vent kort paa at id'et lander fra start-kaldet.
             wait_id_ready(&shared, Duration::from_secs_f64(ID_WAIT_S));
@@ -738,16 +815,19 @@ impl Tracking {
             full.push(("started_at".to_string(), Value::Str(fields::iso(t0))));
             full.push(("ended_at".to_string(), Value::Str(fields::iso(end))));
             full.push(("ttfb_ms".to_string(), int_or_null(ttfb_ms)));
+            full.extend(raad_felter.iter().cloned());
             let full = fields::rens(full);
 
             if let Some(id) = id {
                 if !id.is_empty() {
-                    let patch = fields::rens(vec![
+                    let mut patch_par = vec![
                         ("status".to_string(), Value::Str(status.clone())),
                         ("output_tokens".to_string(), int_or_null(output_tokens)),
                         ("ttfb_ms".to_string(), int_or_null(ttfb_ms)),
                         ("ended_at".to_string(), Value::Str(fields::iso(end))),
-                    ]);
+                    ];
+                    patch_par.extend(raad_felter.iter().cloned());
+                    let patch = fields::rens(patch_par);
                     let patch_body = Value::Object(patch);
                     match bw.call(
                         &format!("/v1/calls/{}", id),

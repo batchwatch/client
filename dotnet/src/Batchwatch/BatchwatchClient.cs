@@ -44,6 +44,37 @@ public sealed class BatchwatchOptions
     public HttpMessageHandler? Handler { get; set; }
 }
 
+/// <summary>The advice we gave for one model, kept for the later completion
+/// (#101).</summary>
+internal sealed record AdviceRecord(bool ActedVerdict, double? DeadlineS, double? QuotedP50S, double? QuotedP90S)
+{
+    /// <summary>
+    /// The fields that may be attached to a completion (#101). Only non-null
+    /// values are included: if a percentile or a deadline is missing, the
+    /// field is DROPPED entirely - we never invent a zero (rule #30).
+    /// </summary>
+    public Dictionary<string, object?> OutcomeFields()
+    {
+        var outFields = new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["acted_verdict"] = ActedVerdict,
+        };
+        if (DeadlineS.HasValue)
+        {
+            outFields["deadline_s"] = DeadlineS.Value;
+        }
+        if (QuotedP50S.HasValue)
+        {
+            outFields["quoted_p50_s"] = QuotedP50S.Value;
+        }
+        if (QuotedP90S.HasValue)
+        {
+            outFields["quoted_p90_s"] = QuotedP90S.Value;
+        }
+        return outFields;
+    }
+}
+
 /// <summary>Options for the "should I batch?" verdict.</summary>
 public sealed class AdviceOptions
 {
@@ -105,22 +136,35 @@ public sealed class BatchwatchClient : IDisposable
     /// <summary>Client version, sent as the user agent.</summary>
     public const string Version = "0.1.0";
 
-    /* Feltnavne der maa forlade maskinen. Alt andet findes ikke i kroppen.
-     * NoContentTests holder listen fast. */
-    internal static readonly HashSet<string> TilladteFelter = new(StringComparer.Ordinal)
+    /* Field names that may leave the machine. Nothing else exists in the body.
+     * NoContentTests pins the list.
+     *
+     * The last four (acted_verdict, deadline_s, quoted_p50_s, quoted_p90_s)
+     * are the verdict-accuracy measurement (#101): the advice we gave
+     * ourselves, attached to the later completion so the SERVER can compare
+     * its own measured duration with what we promised. All numbers and a
+     * decision we made ourselves - no new PII. */
+    internal static readonly HashSet<string> AllowedFields = new(StringComparer.Ordinal)
     {
         "provider", "model", "mode", "endpoint", "requests",
         "input_tokens", "output_tokens", "started_at", "ended_at",
         "status", "ttfb_ms", "source",
+        "acted_verdict", "deadline_s", "quoted_p50_s", "quoted_p90_s",
     };
 
     private static readonly TimeSpan SpoolInterval = TimeSpan.FromSeconds(60);
 
     private readonly HttpClient _http;
-    private readonly bool _ejerHttp;
-    private readonly ConcurrentDictionary<Task, byte> _ivente = new();
-    private long _spoolSidstTicks;
-    private int _spoolKoerer;
+    private readonly bool _ownsHttp;
+    private readonly ConcurrentDictionary<Task, byte> _inFlight = new();
+    private long _spoolLastTicks;
+    private int _spoolRunning;
+
+    /* Last advice per model (#101). When ShouldBatchAsync answers we store
+     * here what we recommended plus the quoted percentiles, so the NEXT
+     * completion for the same model can attach them. The correlation is a
+     * documented approximation: last-advice-per-model, not per-job. */
+    private readonly ConcurrentDictionary<string, AdviceRecord> _advice = new(StringComparer.Ordinal);
 
     /// <summary>The API key in use, or null when anonymous.</summary>
     public string? Token { get; }
@@ -147,24 +191,23 @@ public sealed class BatchwatchClient : IDisposable
         Enabled = o.Enabled;
         OnError = o.OnError;
 
-        var timeout = o.Timeout ?? StandardTimeout();
+        var timeout = o.Timeout ?? DefaultTimeout();
         var handler = o.Handler;
-        _ejerHttp = handler is null;
+        _ownsHttp = handler is null;
         _http = handler is null ? new HttpClient() : new HttpClient(handler, false);
         _http.Timeout = timeout;
 
-        var sti = o.SpoolPath ?? StandardSpool();
-        /* Uden noegle kan /v1/calls/complete ikke tage imod, saa en
-         * spoolfil ville aldrig kunne sendes. Saa lader vi vaere med at
-         * skrive den. */
-        Spool = o.SpoolEnabled && !string.IsNullOrEmpty(sti) && !string.IsNullOrEmpty(Token)
-            ? new Spool(sti!) { OnError = OnError }
+        var path = o.SpoolPath ?? DefaultSpoolPath();
+        /* Without a key /v1/calls/complete cannot accept anything, so a spool
+         * file could never be sent. In that case we do not write one. */
+        Spool = o.SpoolEnabled && !string.IsNullOrEmpty(path) && !string.IsNullOrEmpty(Token)
+            ? new Spool(path!) { OnError = OnError }
             : null;
     }
 
-    private static string? Env(string navn) => Environment.GetEnvironmentVariable(navn);
+    private static string? Env(string name) => Environment.GetEnvironmentVariable(name);
 
-    private static TimeSpan StandardTimeout()
+    private static TimeSpan DefaultTimeout()
     {
         var v = Env("BATCHWATCH_TIMEOUT");
         if (v is not null && double.TryParse(v, NumberStyles.Float,
@@ -175,44 +218,44 @@ public sealed class BatchwatchClient : IDisposable
         return TimeSpan.FromSeconds(2);
     }
 
-    private static string StandardSpool()
+    private static string DefaultSpoolPath()
     {
         var v = Env("BATCHWATCH_SPOOL");
         if (v is not null)
         {
-            return v;                       // tom streng slaar spoolen fra
+            return v;                       // an empty string turns the spool off
         }
         return System.IO.Path.Combine(System.IO.Path.GetTempPath(), "batchwatch-spool.jsonl");
     }
 
-    /* --------------------------------------------------------------- kerne */
+    /* ---------------------------------------------------------------- core */
 
     /// <summary>
     /// One HTTP call. Throws on failure - only the public methods swallow.
     /// </summary>
-    internal async Task<JsonDocument?> KaldAsync(string sti, HttpMethod metode,
-                                                 string? krop = null,
+    internal async Task<JsonDocument?> CallAsync(string path, HttpMethod method,
+                                                 string? body = null,
                                                  CancellationToken ct = default)
     {
-        using var req = new HttpRequestMessage(metode, BaseUrl + sti);
+        using var req = new HttpRequestMessage(method, BaseUrl + path);
         req.Headers.TryAddWithoutValidation("user-agent", "batchwatch-dotnet/" + Version);
         if (!string.IsNullOrEmpty(Token))
         {
             req.Headers.TryAddWithoutValidation("authorization", "Bearer " + Token);
         }
-        if (krop is not null)
+        if (body is not null)
         {
-            req.Content = new StringContent(krop, Encoding.UTF8, "application/json");
+            req.Content = new StringContent(body, Encoding.UTF8, "application/json");
         }
 
-        using var svar = await _http.SendAsync(req, ct).ConfigureAwait(false);
-        svar.EnsureSuccessStatusCode();
-        var raa = await svar.Content.ReadAsStringAsync().ConfigureAwait(false);
-        return string.IsNullOrWhiteSpace(raa) ? null : JsonDocument.Parse(raa);
+        using var response = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+        var raw = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+        return string.IsNullOrWhiteSpace(raw) ? null : JsonDocument.Parse(raw);
     }
 
     /// <summary>Fire and forget. Errors never reach the caller.</summary>
-    internal void Baggrund(Func<Task> fn)
+    internal void Background(Func<Task> fn)
     {
         if (!Enabled)
         {
@@ -230,8 +273,8 @@ public sealed class BatchwatchClient : IDisposable
                 OnError(e);
             }
         });
-        _ivente[t] = 0;
-        _ = t.ContinueWith(x => _ivente.TryRemove(x, out _), TaskScheduler.Default);
+        _inFlight[t] = 0;
+        _ = t.ContinueWith(x => _inFlight.TryRemove(x, out _), TaskScheduler.Default);
     }
 
     /// <summary>
@@ -239,26 +282,26 @@ public sealed class BatchwatchClient : IDisposable
     /// </summary>
     public async Task FlushAsync()
     {
-        while (!_ivente.IsEmpty)
+        while (!_inFlight.IsEmpty)
         {
-            var udestaaende = new List<Task>(_ivente.Keys);
+            var outstanding = new List<Task>(_inFlight.Keys);
             try
             {
-                await Task.WhenAll(udestaaende).ConfigureAwait(false);
+                await Task.WhenAll(outstanding).ConfigureAwait(false);
             }
             catch (Exception e)
             {
-                // Baggrunden sluger selv, saa vi burde aldrig komme her.
+                // The background wrapper swallows, so we should never get here.
                 OnError(e);
             }
-            foreach (var t in udestaaende)
+            foreach (var t in outstanding)
             {
-                _ivente.TryRemove(t, out _);
+                _inFlight.TryRemove(t, out _);
             }
         }
     }
 
-    /* ---------------------------------------------------------- beslutning */
+    /* ------------------------------------------------------------ decision */
 
     /// <summary>What the queue is doing right now, or null if we cannot say.</summary>
     public async Task<JsonDocument?> WaitNowAsync(string model, string provider = "openai",
@@ -269,7 +312,7 @@ public sealed class BatchwatchClient : IDisposable
             var q = $"/v1/wait?provider={Uri.EscapeDataString(provider)}"
                   + $"&model={Uri.EscapeDataString(model)}"
                   + $"&mode={Uri.EscapeDataString(mode)}";
-            var r = await KaldAsync(q, HttpMethod.Get).ConfigureAwait(false);
+            var r = await CallAsync(q, HttpMethod.Get).ConfigureAwait(false);
             if (r is null)
             {
                 return null;
@@ -326,7 +369,7 @@ public sealed class BatchwatchClient : IDisposable
 
         try
         {
-            return await KaldAsync(sb.ToString(), HttpMethod.Get).ConfigureAwait(false);
+            return await CallAsync(sb.ToString(), HttpMethod.Get).ConfigureAwait(false);
         }
         catch (Exception e)
         {
@@ -353,20 +396,87 @@ public sealed class BatchwatchClient : IDisposable
         {
             return fallback;
         }
-        if (!r.RootElement.TryGetProperty("verdict", out var v))
+        var answer = fallback;
+        if (r.RootElement.TryGetProperty("verdict", out var v))
         {
-            return fallback;
+            answer = v.GetString() switch
+            {
+                "run_batch" => true,
+                "run_sync" => false,
+                "batch_at" => false,
+                _ => fallback,
+            };
         }
-        return v.GetString() switch
-        {
-            "run_batch" => true,
-            "run_sync" => false,
-            "batch_at" => false,
-            _ => fallback,
-        };
+        RememberAdvice(model, answer, options?.MaxWait, r);
+        return answer;
     }
 
-    /* ------------------------------------------------------------- maaling */
+    /// <summary>
+    /// Store the advice we just gave for THIS model (#101). Only numbers and
+    /// our own decision end up here - no user data. The quoted percentiles are
+    /// taken from the server response; if one of them is missing we store null
+    /// and simply do not attach it (rule #30: no invented zero).
+    /// </summary>
+    private void RememberAdvice(string model, bool actedVerdict, string? maxWait, JsonDocument answer)
+    {
+        _advice[model] = new AdviceRecord(
+            actedVerdict,
+            Seconds(maxWait),
+            ReadNumber(answer, "p50_s"),
+            ReadNumber(answer, "p90_s"));
+    }
+
+    private static double? ReadNumber(JsonDocument answer, string name)
+    {
+        if (answer.RootElement.TryGetProperty(name, out var e)
+            && e.ValueKind == JsonValueKind.Number
+            && e.TryGetDouble(out var d))
+        {
+            return d;
+        }
+        return null;
+    }
+
+    /// <summary>The most recent advice for a model, or null. The approximation
+    /// is last-advice-per-model: the newest ShouldBatchAsync attaches to the
+    /// next completion of the same model.</summary>
+    internal AdviceRecord? GetAdvice(string model)
+        => _advice.TryGetValue(model, out var r) ? r : null;
+
+    /// <summary>
+    /// Translate a max_wait into seconds, or null if we cannot read it. The
+    /// caller typically writes "15m", "1h", "30s" or "2d" - the same language
+    /// /v1/should-i-batch itself accepts. A bare number is read as seconds. If
+    /// we cannot read it we send null rather than a guess (rule #30).
+    /// </summary>
+    internal static double? Seconds(string? maxWait)
+    {
+        if (string.IsNullOrWhiteSpace(maxWait))
+        {
+            return null;
+        }
+        var s = maxWait!.Trim().ToLowerInvariant();
+        var unit = s[^1];
+        double mult = unit switch
+        {
+            's' => 1,
+            'm' => 60,
+            'h' => 3600,
+            'd' => 86400,
+            _ => 0,
+        };
+        var number = mult > 0 ? s[..^1] : s;
+        if (mult == 0)
+        {
+            mult = 1;
+        }
+        return double.TryParse(number.Trim(), NumberStyles.Float,
+                               CultureInfo.InvariantCulture, out var n)
+            ? n * mult
+            : (double?)null;
+    }
+
+    /* ----------------------------------------------------------- measuring */
 
     /// <summary>
     /// Measure one call. Returns immediately - the submission is in flight
@@ -415,66 +525,65 @@ public sealed class BatchwatchClient : IDisposable
             return 0;
         }
 
-        var poster = Spool.Take();
-        if (poster.Count == 0)
+        var records = Spool.Take();
+        if (records.Count == 0)
         {
             return 0;
         }
 
-        var sendt = 0;
-        var rest = new List<string>(poster);
+        var sent = 0;
+        var rest = new List<string>(records);
         while (rest.Count > 0)
         {
-            var antal = Math.Min(global::Batchwatch.Spool.MaxBatch, rest.Count);
-            var gruppe = rest.GetRange(0, antal);
-            var tilbage = rest.GetRange(antal, rest.Count - antal);
-            var krop = "[" + string.Join(",", gruppe) + "]";
+            var count = Math.Min(global::Batchwatch.Spool.MaxBatch, rest.Count);
+            var group = rest.GetRange(0, count);
+            var remaining = rest.GetRange(count, rest.Count - count);
+            var body = "[" + string.Join(",", group) + "]";
             try
             {
-                using var r = await KaldAsync("/v1/calls/complete", HttpMethod.Post, krop)
+                using var r = await CallAsync("/v1/calls/complete", HttpMethod.Post, body)
                     .ConfigureAwait(false);
                 if (r is not null && r.RootElement.TryGetProperty("accepted", out var a))
                 {
-                    sendt += a.GetInt32();
+                    sent += a.GetInt32();
                 }
             }
             catch (Exception e)
             {
                 OnError(e);
-                // Gruppen der fejlede bliver liggende sammen med resten.
-                var alt = new List<string>(gruppe);
-                alt.AddRange(tilbage);
-                Spool.Keep(alt);
-                return sendt;
+                // The group that failed stays on disk together with the rest.
+                var all = new List<string>(group);
+                all.AddRange(remaining);
+                Spool.Keep(all);
+                return sent;
             }
-            rest = tilbage;
+            rest = remaining;
         }
         Spool.Keep(Array.Empty<string>());
-        return sendt;
+        return sent;
     }
 
     /// <summary>
-    /// Kaldes EFTER et vellykket kald - saa ved vi at netvaerket er oppe
-    /// lige nu, og vi undgaar at hamre paa en server der alligevel ikke
-    /// svarer.
+    /// Called AFTER a successful call - so we know the network is up right
+    /// now, and we avoid hammering a server that is not answering anyway.
     /// </summary>
-    internal async Task MaaskeToemSpoolAsync()
+    internal async Task MaybeDrainSpoolAsync()
     {
         if (Spool is null)
         {
             return;
         }
-        var nu = DateTimeOffset.UtcNow.Ticks;
-        var sidst = Interlocked.Read(ref _spoolSidstTicks);
-        if (nu - sidst < SpoolInterval.Ticks)
+        var now = DateTimeOffset.UtcNow.Ticks;
+        var last = Interlocked.Read(ref _spoolLastTicks);
+        if (now - last < SpoolInterval.Ticks)
         {
             return;
         }
-        if (Interlocked.CompareExchange(ref _spoolKoerer, 1, 0) != 0)
+        if (Interlocked.CompareExchange(ref _spoolRunning, 1, 0) != 0)
         {
             return;
         }
-        Interlocked.Exchange(ref _spoolSidstTicks, nu);
+        Interlocked.Exchange(ref _spoolLastTicks, now);
         try
         {
             await FlushSpoolAsync().ConfigureAwait(false);
@@ -485,41 +594,41 @@ public sealed class BatchwatchClient : IDisposable
         }
         finally
         {
-            Interlocked.Exchange(ref _spoolKoerer, 0);
+            Interlocked.Exchange(ref _spoolRunning, 0);
         }
     }
 
-    /// <summary>Gem en FAERDIG maaling der ikke kunne afleveres.</summary>
-    internal void SpoolMaaling(IReadOnlyDictionary<string, object?> krop)
+    /// <summary>Store a FINISHED measurement that could not be delivered.</summary>
+    internal void SpoolMeasurement(IReadOnlyDictionary<string, object?> body)
     {
-        Spool?.Append(krop);
+        Spool?.Append(body);
     }
 
     /// <summary>
     /// Drop everything that is not on the allowlist.
     /// </summary>
     /// <remarks>
-    /// Sidste stop foer netvaerket. Selv om ingen offentlig metode tager
-    /// imod fritekst, skal DENNE metode vaere det sted man peger paa naar
-    /// nogen spoerger hvordan vi ved at en prompt ikke kan slippe ud.
+    /// The last stop before the network. Even though no public method accepts
+    /// free text, THIS method is the place to point at when someone asks how
+    /// we know a prompt cannot escape.
     /// </remarks>
-    internal static Dictionary<string, object?> Rens(IReadOnlyDictionary<string, object?> krop)
+    internal static Dictionary<string, object?> Scrub(IReadOnlyDictionary<string, object?> body)
     {
-        var ud = new Dictionary<string, object?>(StringComparer.Ordinal);
-        foreach (var kv in krop)
+        var outBody = new Dictionary<string, object?>(StringComparer.Ordinal);
+        foreach (var kv in body)
         {
-            if (TilladteFelter.Contains(kv.Key))
+            if (AllowedFields.Contains(kv.Key))
             {
-                ud[kv.Key] = kv.Value;
+                outBody[kv.Key] = kv.Value;
             }
         }
-        return ud;
+        return outBody;
     }
 
     /// <inheritdoc/>
     public void Dispose()
     {
-        if (_ejerHttp)
+        if (_ownsHttp)
         {
             _http.Dispose();
         }

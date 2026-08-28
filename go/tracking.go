@@ -137,6 +137,11 @@ func (t *Tracking) Done(opts DoneOpts) {
 	// different.
 	outputTokens := opts.OutputTokens
 
+	// Verdict-accuracy (#101): the latest advice for THIS model, attached to
+	// the completion. No advice -> empty map -> the fields are dropped.
+	model, _ := t.krop["model"].(string)
+	raadFelter := udfaldsfelter(t.bw.hentRaad(model))
+
 	t.bw.background(func() {
 		// Wait briefly for the id from the start call.
 		select {
@@ -147,22 +152,30 @@ func (t *Tracking) Done(opts DoneOpts) {
 		id := t.id
 		t.mu.Unlock()
 
-		full := Rens(t.merge(map[string]any{
+		fullExtra := map[string]any{
 			"input_tokens":  intOrNil(inputTokens),
 			"output_tokens": intOrNil(outputTokens),
 			"status":        status,
 			"started_at":    iso(t.t0),
 			"ended_at":      iso(end),
 			"ttfb_ms":       intOrNil(opts.TTFBMs),
-		}))
+		}
+		for k, v := range raadFelter {
+			fullExtra[k] = v
+		}
+		full := Rens(t.merge(fullExtra))
 
 		if id != "" {
-			patch := Rens(map[string]any{
+			patchBody := map[string]any{
 				"status":        status,
 				"output_tokens": intOrNil(outputTokens),
 				"ttfb_ms":       intOrNil(opts.TTFBMs),
 				"ended_at":      iso(end),
-			})
+			}
+			for k, v := range raadFelter {
+				patchBody[k] = v
+			}
+			patch := Rens(patchBody)
 			_, err := t.bw.call(context.Background(), "/v1/calls/"+id, "PATCH", patch, 0)
 			if err == nil {
 				return

@@ -8,37 +8,38 @@ using Xunit;
 namespace Batchwatch.Tests;
 
 /// <summary>
-/// Spoolen: maalinger gaar ikke tabt fordi netvaerket var nede.
+/// The spool: measurements are not lost because the network was down.
 ///
-/// Det er praecis naar det halter at maalingen er interessant, saa det er
-/// ogsaa praecis der en klient uden spool taber det man ville have vidst.
+/// A measurement is exactly the most interesting when things are failing, so
+/// that is also exactly where a client without a spool loses what you would
+/// have wanted to know.
 /// </summary>
 public class SpoolTests
 {
-    private static BatchwatchClient Nede(string sti) => new(new BatchwatchOptions
+    private static BatchwatchClient Down(string path) => new(new BatchwatchOptions
     {
-        BaseUrl = Udstyr.LukketPort(),
+        BaseUrl = Harness.ClosedPort(),
         Token = "tk_test",
         Timeout = TimeSpan.FromMilliseconds(500),
-        SpoolPath = sti,
+        SpoolPath = path,
     });
 
     [Fact]
-    public async Task Maalingen_lander_paa_disken_naar_serveren_er_nede()
+    public async Task The_measurement_lands_on_disk_when_the_server_is_down()
     {
-        var sti = Udstyr.TempSti();
-        using (var bw = Nede(sti))
+        var path = Harness.TempPath();
+        using (var bw = Down(path))
         {
             var t = bw.Track("gpt-5.6-sol", inputTokens: 9720);
             t.Done(outputTokens: 4519);
             await bw.FlushAsync();
         }
 
-        var poster = Udstyr.Linjer(sti);
-        Assert.Single(poster);
-        var p = poster[0].RootElement;
-        // Hele maalingen skal vaere der - ellers kan /v1/calls/complete ikke
-        // tage imod den senere.
+        var records = Harness.Lines(path);
+        Assert.Single(records);
+        var p = records[0].RootElement;
+        // The whole measurement must be there - otherwise /v1/calls/complete
+        // cannot accept it later.
         Assert.Equal("gpt-5.6-sol", p.GetProperty("model").GetString());
         Assert.Equal("openai", p.GetProperty("provider").GetString());
         Assert.Equal("batch", p.GetProperty("mode").GetString());
@@ -50,116 +51,116 @@ public class SpoolTests
     }
 
     [Fact]
-    public async Task Det_spoolede_bliver_sendt_senere()
+    public async Task The_spooled_records_are_sent_later()
     {
-        var sti = Udstyr.TempSti();
-        using (var nede = Nede(sti))
+        var path = Harness.TempPath();
+        using (var down = Down(path))
         {
             for (var i = 0; i < 3; i++)
             {
-                var t = nede.Track("gpt-5.6-sol", inputTokens: 100);
+                var t = down.Track("gpt-5.6-sol", inputTokens: 100);
                 t.Done(outputTokens: 40);
             }
-            await nede.FlushAsync();
+            await down.FlushAsync();
         }
-        Assert.Equal(3, Udstyr.Linjer(sti).Count);
+        Assert.Equal(3, Harness.Lines(path).Count);
 
-        var h = new OptagendeHandler();
-        using var oppe = new BatchwatchClient(new BatchwatchOptions
+        var h = new RecordingHandler();
+        using var up = new BatchwatchClient(new BatchwatchOptions
         {
             BaseUrl = "http://batchwatch.test", Handler = h, Token = "tk_test",
-            SpoolPath = sti,
+            SpoolPath = path,
         });
-        Assert.Equal(3, await oppe.FlushSpoolAsync());
+        Assert.Equal(3, await up.FlushSpoolAsync());
 
-        var kald = h.KaldTil("/v1/calls/complete", "POST");
-        Assert.Single(kald);
-        using var d = JsonDocument.Parse(kald[0].Body);
+        var calls = h.CallsTo("/v1/calls/complete", "POST");
+        Assert.Single(calls);
+        using var d = JsonDocument.Parse(calls[0].Body);
         Assert.Equal(JsonValueKind.Array, d.RootElement.ValueKind);
         Assert.Equal(3, d.RootElement.GetArrayLength());
-        Assert.Equal("Bearer tk_test", kald[0].Headers["authorization"]);
-        Assert.False(File.Exists(sti));
-        Assert.False(File.Exists(sti + ".pending"));
+        Assert.Equal("Bearer tk_test", calls[0].Headers["authorization"]);
+        Assert.False(File.Exists(path));
+        Assert.False(File.Exists(path + ".pending"));
     }
 
     [Fact]
-    public async Task Fejlet_afsendelse_taber_ikke_noget()
+    public async Task A_failed_send_loses_nothing()
     {
-        var sti = Udstyr.TempSti();
-        var s = new Spool(sti);
+        var path = Harness.TempPath();
+        var s = new Spool(path);
         s.Append(new Dictionary<string, object?> { ["model"] = "m", ["input_tokens"] = 1 });
         s.Append(new Dictionary<string, object?> { ["model"] = "m", ["input_tokens"] = 2 });
 
-        using var bw = Nede(sti);
+        using var bw = Down(path);
         Assert.Equal(0, await bw.FlushSpoolAsync());
-        Assert.Equal(2, Udstyr.Linjer(sti + ".pending").Count);
-        // ... og naeste forsoeg tager dem med igen.
-        Assert.Equal(2, new Spool(sti).Size());
+        Assert.Equal(2, Harness.Lines(path + ".pending").Count);
+        // ... and the next attempt picks them up again.
+        Assert.Equal(2, new Spool(path).Size());
     }
 
     [Fact]
-    public async Task Uden_token_spooles_der_ikke()
+    public async Task Without_a_token_nothing_is_spooled()
     {
-        // /v1/calls/complete kraever en noegle. En fil vi aldrig kan sende
-        // er ikke datasikring, det er en disklaek - saa lader vi den vaere.
-        var sti = Udstyr.TempSti();
+        // /v1/calls/complete needs a key. A file we can never send is not data
+        // safety, it is a disk leak - so we leave it alone.
+        var path = Harness.TempPath();
         using var bw = new BatchwatchClient(new BatchwatchOptions
         {
-            BaseUrl = Udstyr.LukketPort(),
+            BaseUrl = Harness.ClosedPort(),
             Timeout = TimeSpan.FromMilliseconds(500),
-            SpoolPath = sti,
+            SpoolPath = path,
         });
         Assert.Null(bw.Spool);
         var t = bw.Track("gpt-5.6-sol", inputTokens: 10);
         t.Done(outputTokens: 5);
         await bw.FlushAsync();
-        Assert.False(File.Exists(sti));
+        Assert.False(File.Exists(path));
     }
 
     [Fact]
-    public void Spoolen_har_et_loft()
+    public void The_spool_has_a_ceiling()
     {
-        // En uges nedbrud maa ikke fylde brugerens disk.
-        var sti = Udstyr.TempSti();
-        var s = new Spool(sti, maxBytes: 100);
+        // A week-long outage must not fill the user's disk.
+        var path = Harness.TempPath();
+        var s = new Spool(path, maxBytes: 100);
         Assert.True(s.Append(new Dictionary<string, object?> { ["model"] = new string('m', 150) }));
-        Assert.False(s.Append(new Dictionary<string, object?> { ["model"] = "endnu en" }));
-        Assert.Single(Udstyr.Linjer(sti));
+        Assert.False(s.Append(new Dictionary<string, object?> { ["model"] = "one more" }));
+        Assert.Single(Harness.Lines(path));
     }
 
     [Fact]
-    public void Halv_linje_efter_nedbrud_koster_ikke_resten()
+    public void A_half_line_after_a_crash_does_not_cost_the_rest()
     {
-        var sti = Udstyr.TempSti();
-        var s = new Spool(sti);
+        var path = Harness.TempPath();
+        var s = new Spool(path);
         s.Append(new Dictionary<string, object?> { ["model"] = "a" });
-        File.AppendAllText(sti, "{\"model\": \"b\", \"inp");     // nedbrud midt i
+        File.AppendAllText(path, "{\"model\": \"b\", \"inp");     // crash mid-write
         s.Append(new Dictionary<string, object?> { ["model"] = "c" });
 
-        var poster = s.Take();
-        Assert.Equal(2, poster.Count);
-        Assert.Contains("\"a\"", poster[0], StringComparison.Ordinal);
-        Assert.Contains("\"c\"", poster[1], StringComparison.Ordinal);
+        var records = s.Take();
+        Assert.Equal(2, records.Count);
+        Assert.Contains("\"a\"", records[0], StringComparison.Ordinal);
+        Assert.Contains("\"c\"", records[1], StringComparison.Ordinal);
     }
 
     [Fact]
-    public void Samtidige_afslutninger_taber_ikke_maalinger()
+    public void Concurrent_completions_do_not_lose_measurements()
     {
-        /* Regressionstest paa en fejl der var der - fundet i
-         * Python-klienten, hvor tre samtidige afslutninger gav to linjer:
-         * "find enden af filen, skriv" er ikke atomart. */
-        var sti = Udstyr.TempSti();
-        var s = new Spool(sti);
+        /* Regression test for a bug that was there - found in the Python
+         * client, where three concurrent completions produced two lines:
+         * "find the end of the file, write" is not atomic. */
+        var path = Harness.TempPath();
+        var s = new Spool(path);
         Parallel.For(0, 40, i =>
             s.Append(new Dictionary<string, object?>
             {
                 ["model"] = "gpt-5.6-sol", ["input_tokens"] = i,
             }));
 
-        var poster = Udstyr.Linjer(sti);
-        Assert.Equal(40, poster.Count);
+        var records = Harness.Lines(path);
+        Assert.Equal(40, records.Count);
         var set = new HashSet<long>();
-        foreach (var p in poster)
+        foreach (var p in records)
         {
             set.Add(p.RootElement.GetProperty("input_tokens").GetInt64());
         }
@@ -167,47 +168,47 @@ public class SpoolTests
     }
 
     [Fact]
-    public async Task Toemmes_af_sig_selv_naar_netvaerket_kommer_tilbage()
+    public async Task It_drains_itself_when_the_network_comes_back()
     {
-        /* Den bruger der aldrig kalder FlushSpoolAsync skal ogsaa faa sine
-         * data afsted. Vi proever naar vi lige har haft et vellykket kald -
-         * saa VED vi at netvaerket er oppe. */
-        var sti = Udstyr.TempSti();
-        new Spool(sti).Append(new Dictionary<string, object?>
+        /* The user who never calls FlushSpoolAsync must also get their data
+         * sent. We try right after a successful call - because that is when we
+         * KNOW the network is up. */
+        var path = Harness.TempPath();
+        new Spool(path).Append(new Dictionary<string, object?>
         {
             ["provider"] = "openai", ["model"] = "gpt-5.6-sol", ["mode"] = "batch",
             ["input_tokens"] = 100, ["output_tokens"] = null, ["status"] = "completed",
             ["started_at"] = "2026-08-25T10:00:00Z", ["ended_at"] = "2026-08-25T10:04:00Z",
         });
 
-        var h = new OptagendeHandler();
+        var h = new RecordingHandler();
         using var bw = new BatchwatchClient(new BatchwatchOptions
         {
             BaseUrl = "http://batchwatch.test", Handler = h, Token = "tk_test",
-            SpoolPath = sti,
+            SpoolPath = path,
         });
         var t = bw.Track("gpt-5.6-sol", inputTokens: 10);
         t.Done(outputTokens: 5);
         await bw.FlushAsync();
 
-        Assert.NotEmpty(h.KaldTil("/v1/calls/complete", "POST"));
-        Assert.False(File.Exists(sti));
+        Assert.NotEmpty(h.CallsTo("/v1/calls/complete", "POST"));
+        Assert.False(File.Exists(path));
     }
 
     [Fact]
-    public void Rens_smider_alt_udenfor_listen_vaek()
+    public void Scrub_drops_everything_off_the_list()
     {
-        // Enhedstesten paa selve spaerren. Rens er det sted man peger paa
-        // naar nogen spoerger hvordan vi ved at en prompt ikke kan slippe ud.
-        var ud = BatchwatchClient.Rens(new Dictionary<string, object?>
+        // The unit test on the barrier itself. Scrub is the place to point at
+        // when someone asks how we know a prompt cannot escape.
+        var outBody = BatchwatchClient.Scrub(new Dictionary<string, object?>
         {
             ["model"] = "m",
             ["prompt"] = "SECRET-PROMPT",
             ["messages"] = "SECRET-COMPLETION",
             ["input_tokens"] = 5,
         });
-        Assert.Equal(2, ud.Count);
-        Assert.Equal("m", ud["model"]);
-        Assert.Equal(5, ud["input_tokens"]);
+        Assert.Equal(2, outBody.Count);
+        Assert.Equal("m", outBody["model"]);
+        Assert.Equal(5, outBody["input_tokens"]);
     }
 }

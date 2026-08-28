@@ -35,12 +35,60 @@ import { MAX_BATCH, Spool } from './spool.ts';
 export const VERSION = '0.1.0';
 
 /* Feltnavne der maa forlade maskinen. Alt andet findes ikke i kroppen.
- * Testen test/no-content.test.ts holder listen fast. */
+ * Testen test/no-content.test.ts holder listen fast.
+ *
+ * De fire sidste (acted_verdict, deadline_s, quoted_p50_s, quoted_p90_s) er
+ * udfaldsmaalingen (#101): raadet vi selv gav, haeftet paa den senere
+ * afslutning saa SERVEREN kan sammenholde sin egen maalte varighed med hvad
+ * vi lovede. Alt er tal og en beslutning vi selv traf - ingen ny PII. */
 export const TILLADTE_FELTER: ReadonlySet<string> = new Set([
   'provider', 'model', 'mode', 'endpoint', 'requests',
   'input_tokens', 'output_tokens', 'started_at', 'ended_at',
   'status', 'ttfb_ms', 'source',
+  'acted_verdict', 'deadline_s', 'quoted_p50_s', 'quoted_p90_s',
 ]);
+
+/** Det raad vi gav for en model, gemt til den senere afslutning (#101). */
+export interface Raad {
+  acted_verdict: boolean;
+  /** max_wait kalderen spurgte om, i sekunder. null hvis vi ikke kunne tyde det. */
+  deadline_s: number | null;
+  quoted_p50_s: number | null;
+  quoted_p90_s: number | null;
+}
+
+/** Oversaet et maxWait til sekunder, eller null hvis vi ikke kan tyde det.
+ *
+ * Kalderen skriver typisk '15m', '1h', '30s' eller '2d' - samme sprog som
+ * /v1/should-i-batch selv tager imod. Et blankt tal laeses som sekunder.
+ * Kan vi ikke tyde det, sender vi hellere null end et gaet (regel #30). */
+export function sekunder(maxWait?: string | number | null): number | null {
+  if (maxWait == null) return null;
+  if (typeof maxWait === 'number') return Number.isFinite(maxWait) ? maxWait : null;
+  const s = maxWait.trim().toLowerCase();
+  if (!s) return null;
+  const faktor: Record<string, number> = { s: 1, m: 60, h: 3600, d: 86400 };
+  const enhed = s.slice(-1);
+  const mult = faktor[enhed];
+  const [tal, gange] = mult !== undefined ? [s.slice(0, -1), mult] : [s, 1];
+  const n = Number(tal);
+  return Number.isFinite(n) && tal.trim() !== '' ? n * gange : null;
+}
+
+/** De felter fra et gemt raad der maa haeftes paa en afslutning (#101).
+ *
+ * Kun ikke-null vaerdier kommer med: mangler en percentil eller en frist,
+ * UDELADES feltet helt - vi opfinder ikke et nul (regel #30). Uden raad
+ * overhovedet er resultatet en tom Krop, saa ingenting haeftes paa. */
+export function udfaldsfelter(raad?: Raad | null): Krop {
+  if (!raad) return {};
+  const ud: Krop = {};
+  if (raad.acted_verdict != null) ud['acted_verdict'] = raad.acted_verdict;
+  if (raad.deadline_s != null) ud['deadline_s'] = raad.deadline_s;
+  if (raad.quoted_p50_s != null) ud['quoted_p50_s'] = raad.quoted_p50_s;
+  if (raad.quoted_p90_s != null) ud['quoted_p90_s'] = raad.quoted_p90_s;
+  return ud;
+}
 
 export type Krop = Record<string, unknown>;
 export type Svar = Record<string, unknown>;
@@ -177,6 +225,11 @@ export class Batchwatch {
   private ivente = new Set<Promise<unknown>>();
   private spoolSidst = 0;
   private spoolKoerer = false;
+  /* Sidste raad pr. model (#101). Naar shouldBatch svarer, gemmer vi her
+   * hvad vi anbefalede + de citerede percentiler, saa den NAESTE afslutning
+   * for samme model kan haefte dem paa. Korrelationen er en dokumenteret
+   * tilnaermelse: seneste-raad-pr-model, ikke pr-job. */
+  private raad = new Map<string, Raad>();
 
   constructor(opts: BatchwatchOptions = {}) {
     this.token = opts.token ?? env('BATCHWATCH_TOKEN') ?? null;
@@ -288,9 +341,36 @@ export class Batchwatch {
     const r = await this.advice(model, opts);
     if (!r) return fallback;
     const v = r['verdict'];
-    if (v === 'run_batch') return true;
-    if (v === 'run_sync' || v === 'batch_at') return false;
-    return fallback;
+    let svar: boolean;
+    if (v === 'run_batch') svar = true;
+    else if (v === 'run_sync' || v === 'batch_at') svar = false;
+    else svar = fallback;
+    this.huskRaad(model, svar, opts.maxWait, r);
+    return svar;
+  }
+
+  /** @internal Gem det raad vi lige gav for DENNE model (#101).
+   *
+   * Kun tal og vores egen beslutning ender her - intet brugerdata. De
+   * citerede percentiler tages fra serverens svar; mangler et af dem, gemmer
+   * vi null og haefter det simpelthen ikke paa (regel #30: intet opfundet 0). */
+  huskRaad(model: string, actedVerdict: boolean,
+           maxWait: string | undefined, svar: Svar): void {
+    const tal = (x: unknown): number | null =>
+      typeof x === 'number' && Number.isFinite(x) ? x : null;
+    this.raad.set(model, {
+      acted_verdict: actedVerdict,
+      deadline_s: sekunder(maxWait),
+      quoted_p50_s: tal(svar['p50_s']),
+      quoted_p90_s: tal(svar['p90_s']),
+    });
+  }
+
+  /** @internal Det seneste raad for en model, eller undefined. Tilnaermelsen
+   * er seneste-raad-pr-model: det nyeste shouldBatch haefter paa den naeste
+   * afslutning af samme model. */
+  hentRaad(model: string): Raad | undefined {
+    return this.raad.get(model);
   }
 
   /* -------------------------------------------------------- abonnement */
@@ -439,6 +519,7 @@ export class Batchwatch {
 export class Tracking {
   private bw: Batchwatch;
   private krop: Krop;
+  private model: string;
   private inputTokens: number | null;
   private t0 = new Date();
   private afsluttet = false;
@@ -446,6 +527,7 @@ export class Tracking {
 
   constructor(bw: Batchwatch, model: string, opts: TrackOptions) {
     this.bw = bw;
+    this.model = model;
     this.krop = {
       provider: opts.provider ?? 'openai',
       model,
@@ -494,6 +576,9 @@ export class Tracking {
      * fravaer. Nul er et maalt tal og betyder noget helt andet. */
     const outputTokens = opts.outputTokens ?? null;
     const ttfbMs = opts.ttfbMs ?? null;
+    /* Udfaldsmaalingen (#101): det seneste raad for DENNE model, haeftet paa
+     * afslutningen. Intet raad -> tom -> felterne udelades helt. */
+    const raad = udfaldsfelter(this.bw.hentRaad(this.model));
 
     this.bw._baggrund(async () => {
       const id = await this.startet;
@@ -505,12 +590,14 @@ export class Tracking {
         ttfb_ms: ttfbMs,
         started_at: iso(this.t0),
         ended_at: iso(slut),
+        ...raad,
       });
       if (id) {
         try {
           await this.bw._kald('/v1/calls/' + id, 'PATCH', rens({
             status, output_tokens: outputTokens, ttfb_ms: ttfbMs,
             ended_at: iso(slut),
+            ...raad,
           }));
           return;
         } catch (e) {

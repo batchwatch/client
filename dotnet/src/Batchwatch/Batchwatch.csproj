@@ -8,9 +8,9 @@
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
   </PropertyGroup>
 
-  <!-- NuGet. Ingen afhaengigheder: System.Text.Json og HttpClient ligger i
-       rammevaerket, og en klient man skal traekke pakker ind for at proeve,
-       bliver ikke proevet. -->
+  <!-- NuGet. No dependencies: System.Text.Json and HttpClient ship with the
+       framework, and a client you have to pull packages in to try does not
+       get tried. -->
   <PropertyGroup>
     <PackageId>Batchwatch</PackageId>
     <Version>0.1.0</Version>
@@ -26,8 +26,8 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- Testene skal kunne se allowlisten og Rens() uden at de bliver en
-         del af det offentlige API. -->
+    <!-- The tests need to see the allowlist and Scrub() without them
+         becoming part of the public API. -->
     <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleToAttribute">
       <_Parameter1>Batchwatch.Tests</_Parameter1>
     </AssemblyAttribute>

@@ -50,12 +50,18 @@ module Batchwatch
   ID_VENT_S = 3.0
 
   # Feltnavne der maa forlade maskinen. Alt andet findes ikke i kroppen.
-  # Testen test_no_content.rb holder listen fast. Samme tolv felter som
+  # Testen test_no_content.rb holder listen fast. Samme felter som
   # Python-, Go-, TypeScript- og .NET-klienterne.
+  #
+  # De fire sidste (acted_verdict, deadline_s, quoted_p50_s, quoted_p90_s) er
+  # udfaldsmaalingen (#101): raadet vi selv gav, haeftet paa den senere
+  # afslutning saa SERVEREN kan sammenholde sin egen maalte varighed med hvad
+  # vi lovede. Alt er tal og en beslutning vi selv traf - ingen ny PII.
   TILLADTE_FELTER = %w[
     provider model mode endpoint requests
     input_tokens output_tokens started_at ended_at
     status ttfb_ms source
+    acted_verdict deadline_s quoted_p50_s quoted_p90_s
   ].freeze
 
   def self.standard_url
@@ -88,6 +94,48 @@ module Batchwatch
 
   def self.iso(tid)
     tid.utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+  end
+
+  # Oversaet et max_wait til sekunder, eller nil hvis vi ikke kan tyde det.
+  #
+  # Kalderen skriver typisk "15m", "1h", "30s" eller "2d" - samme sprog som
+  # /v1/should-i-batch selv tager imod. Et blankt tal laeses som sekunder. Kan
+  # vi ikke tyde det, sender vi hellere nil end et gaet (regel #30).
+  def self.sekunder(max_wait)
+    return nil if max_wait.nil?
+    return max_wait.to_f if max_wait.is_a?(Numeric)
+
+    s = max_wait.to_s.strip.downcase
+    return nil if s.empty?
+
+    faktor = { "s" => 1.0, "m" => 60.0, "h" => 3600.0, "d" => 86_400.0 }
+    enhed = s[-1]
+    if faktor.key?(enhed)
+      tal = s[0..-2]
+      mult = faktor[enhed]
+    else
+      tal = s
+      mult = 1.0
+    end
+    tal = tal.strip
+    return nil unless tal.match?(/\A-?\d+(\.\d+)?\z/)
+
+    tal.to_f * mult
+  end
+
+  # De felter fra et gemt raad der maa haeftes paa en afslutning (#101).
+  #
+  # Kun ikke-nil vaerdier kommer med: mangler en percentil eller en frist,
+  # UDELADES feltet helt - vi opfinder ikke et nul (regel #30). Uden raad
+  # overhovedet er resultatet en tom hash, saa ingenting haeftes paa.
+  def self.udfaldsfelter(raad)
+    return {} if raad.nil?
+
+    ud = { "acted_verdict" => raad["acted_verdict"] }
+    %w[deadline_s quoted_p50_s quoted_p90_s].each do |navn|
+      ud[navn] = raad[navn] unless raad[navn].nil?
+    end
+    ud
   end
 
   # En ikke-2xx-svar. Naar aldrig kalderen af en offentlig metode - kun den
@@ -140,6 +188,12 @@ module Batchwatch
       end
       @spool_sidst = 0.0
       @spool_laas = Mutex.new
+      # Sidste raad pr. model (#101). Naar should_batch svarer, gemmer vi her
+      # hvad vi anbefalede + de citerede percentiler, saa den NAESTE afslutning
+      # for samme model kan haefte dem paa. Korrelationen er en dokumenteret
+      # tilnaermelse: seneste-raad-pr-model, ikke pr-job.
+      @raad = {}
+      @raad_laas = Mutex.new
     end
 
     # ---------------------------------------------------------------- kerne
@@ -259,11 +313,35 @@ module Batchwatch
       r = advice(model, max_wait: max_wait, **kw)
       return default unless r
 
-      case r["verdict"]
-      when "run_batch" then true
-      when "run_sync", "batch_at" then false
-      else default
-      end
+      svar = case r["verdict"]
+             when "run_batch" then true
+             when "run_sync", "batch_at" then false
+             else default
+             end
+      husk_raad(model, svar, max_wait, r)
+      svar
+    end
+
+    # Gem det raad vi lige gav for DENNE model (#101). Kun tal og vores egen
+    # beslutning ender her - intet brugerdata. De citerede percentiler tages
+    # fra serverens svar; mangler et af dem, gemmer vi nil og haefter det
+    # simpelthen ikke paa (regel #30: intet opfundet 0).
+    def husk_raad(model, acted_verdict, max_wait, svar)
+      tal = ->(v) { v.is_a?(Numeric) ? v.to_f : nil }
+      raad = {
+        "acted_verdict" => acted_verdict,
+        "deadline_s" => Batchwatch.sekunder(max_wait),
+        "quoted_p50_s" => tal.call(svar["p50_s"]),
+        "quoted_p90_s" => tal.call(svar["p90_s"])
+      }
+      @raad_laas.synchronize { @raad[model] = raad }
+    end
+
+    # Det seneste raad for en model, eller nil. Tilnaermelsen er
+    # seneste-raad-pr-model: det nyeste should_batch haefter paa den naeste
+    # afslutning af samme model.
+    def hent_raad(model)
+      @raad_laas.synchronize { @raad[model] }
     end
 
     # ------------------------------------------------------------- maaling
@@ -432,6 +510,10 @@ module Batchwatch
       end
       slut = Time.now
 
+      # Udfaldsmaalingen (#101): det seneste raad for DENNE model, haeftet paa
+      # afslutningen. Intet raad -> tom hash -> felterne udelades helt.
+      raad = Batchwatch.udfaldsfelter(@bw.hent_raad(@krop["model"]))
+
       @bw.i_baggrunden do
         # Vent kort paa at id'et lander fra start-kaldet.
         vent_paa_id
@@ -443,12 +525,13 @@ module Batchwatch
                     "started_at" => Batchwatch.iso(@t0),
                     "ended_at" => Batchwatch.iso(slut))
         fuld["ttfb_ms"] = ttfb_ms unless ttfb_ms.nil?
+        fuld.merge!(raad)
 
         if id
           begin
             @bw.kald("/v1/calls/#{id}", metode: "PATCH", krop: Batchwatch.rens(
-              "status" => status, "output_tokens" => output_tokens,
-              "ttfb_ms" => ttfb_ms, "ended_at" => Batchwatch.iso(slut)
+              { "status" => status, "output_tokens" => output_tokens,
+                "ttfb_ms" => ttfb_ms, "ended_at" => Batchwatch.iso(slut) }.merge(raad)
             ))
             next
           rescue StandardError

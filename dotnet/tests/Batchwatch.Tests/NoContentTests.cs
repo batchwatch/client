@@ -6,21 +6,21 @@ using Xunit;
 namespace Batchwatch.Tests;
 
 /// <summary>
-/// Klienten sender tider og tokental. Aldrig prompt, aldrig svar.
+/// The client sends times and token counts. Never a prompt, never a response.
 ///
-/// Og: output_tokens defaulter til null, ALDRIG 0. Nul er en maaling,
-/// fravaer er ikke, og serveren prissaetter dem forskelligt med vilje -
-/// output koster fem-seks gange saa meget som input, saa et default paa nul
-/// giver en systematisk for lav besparelse uden at nogen kan se det.
+/// And: output_tokens defaults to null, NEVER 0. Zero is a measurement,
+/// absence is not, and the server prices them differently on purpose - output
+/// costs five to six times as much as input, so a default of zero gives a
+/// systematically too-low saving that nobody can see.
 /// </summary>
 public class NoContentTests
 {
-    private const string HemmeligPrompt = "SECRET-PROMPT-kundens-journal-cpr-0101781234";
-    private const string HemmeligtSvar = "SECRET-COMPLETION-diagnosen-er-fortrolig";
+    private const string SecretPrompt = "SECRET-PROMPT-customer-record-ssn-0101781234";
+    private const string SecretCompletion = "SECRET-COMPLETION-the-diagnosis-is-confidential";
 
-    private static (BatchwatchClient, OptagendeHandler) Klient()
+    private static (BatchwatchClient, RecordingHandler) Client()
     {
-        var h = new OptagendeHandler();
+        var h = new RecordingHandler();
         var bw = new BatchwatchClient(new BatchwatchOptions
         {
             BaseUrl = "http://batchwatch.test", Handler = h, SpoolEnabled = false,
@@ -29,33 +29,33 @@ public class NoContentTests
     }
 
     [Fact]
-    public async Task Ingen_prompt_eller_svar_forlader_maskinen()
+    public async Task No_prompt_or_response_leaves_the_machine()
     {
-        var (bw, h) = Klient();
+        var (bw, h) = Client();
         using (bw)
         {
-            var prompt = HemmeligPrompt;          // brugerens data, i hans egen kode
-            var svar = HemmeligtSvar;
+            var prompt = SecretPrompt;            // the user's data, in their own code
+            var completion = SecretCompletion;
             var t = bw.Track("gpt-5.6-sol", inputTokens: 9720);
-            t.Done(outputTokens: svar.Split('-').Length);
+            t.Done(outputTokens: completion.Split('-').Length);
             await bw.FlushAsync();
 
-            var alt = h.AltViModtog();
-            Assert.DoesNotContain(HemmeligPrompt, alt, StringComparison.Ordinal);
-            Assert.DoesNotContain(HemmeligtSvar, alt, StringComparison.Ordinal);
-            Assert.DoesNotContain(prompt, alt, StringComparison.Ordinal);
+            var all = h.EverythingWeReceived();
+            Assert.DoesNotContain(SecretPrompt, all, StringComparison.Ordinal);
+            Assert.DoesNotContain(SecretCompletion, all, StringComparison.Ordinal);
+            Assert.DoesNotContain(prompt, all, StringComparison.Ordinal);
 
-            // Positiv kontrol: optageren VIRKER. Uden den her ville testen
-            // ovenfor ogsaa bestaa hvis klienten slet ikke havde sendt noget.
-            Assert.Contains("gpt-5.6-sol", alt, StringComparison.Ordinal);
-            Assert.Contains("9720", alt, StringComparison.Ordinal);
+            // Positive control: the recorder WORKS. Without this the test above
+            // would also pass if the client had sent nothing at all.
+            Assert.Contains("gpt-5.6-sol", all, StringComparison.Ordinal);
+            Assert.Contains("9720", all, StringComparison.Ordinal);
         }
     }
 
     [Fact]
-    public async Task Kroppen_indeholder_kun_tilladte_felter()
+    public async Task The_body_contains_only_allowed_fields()
     {
-        var (bw, h) = Klient();
+        var (bw, h) = Client();
         using (bw)
         {
             var t = bw.Track("gpt-5.6-sol", inputTokens: 9720,
@@ -63,106 +63,135 @@ public class NoContentTests
             t.Done(outputTokens: 4519);
             await bw.FlushAsync();
 
-            var kald = h.KaldTil("/v1/calls");
-            Assert.NotEmpty(kald);                // ellers beviser testen intet
-            foreach (var k in kald)
+            var calls = h.CallsTo("/v1/calls");
+            Assert.NotEmpty(calls);               // otherwise the test proves nothing
+            foreach (var c in calls)
             {
-                using var d = JsonDocument.Parse(k.Body);
-                foreach (var felt in d.RootElement.EnumerateObject())
+                using var d = JsonDocument.Parse(c.Body);
+                foreach (var field in d.RootElement.EnumerateObject())
                 {
-                    Assert.True(BatchwatchClientTilgang.ErTilladt(felt.Name),
-                                "ukendt felt sendt: " + felt.Name);
+                    Assert.True(BatchwatchClientAccess.IsAllowed(field.Name),
+                                "unknown field sent: " + field.Name);
                 }
             }
         }
     }
 
     [Fact]
-    public async Task Output_tokens_er_null_naar_de_er_ukendte()
+    public async Task The_start_request_carries_the_measured_values()
     {
-        var (bw, h) = Klient();
+        // "Builds a correct request": the start POST /v1/calls must carry
+        // exactly the values the caller passed to Track(), in the shape the
+        // server expects.
+        var (bw, h) = Client();
+        using (bw)
+        {
+            var t = bw.Track("gpt-5.6-sol", provider: "anthropic", mode: "batch",
+                             requests: 3, inputTokens: 9720,
+                             endpoint: "/v1/chat/completions");
+            t.Done(outputTokens: 4519);
+            await bw.FlushAsync();
+
+            var start = h.CallsTo("/v1/calls", "POST");
+            Assert.NotEmpty(start);
+            using var d = JsonDocument.Parse(start[0].Body);
+            var root = d.RootElement;
+            Assert.Equal("gpt-5.6-sol", root.GetProperty("model").GetString());
+            Assert.Equal("anthropic", root.GetProperty("provider").GetString());
+            Assert.Equal("batch", root.GetProperty("mode").GetString());
+            Assert.Equal(3, root.GetProperty("requests").GetInt32());
+            Assert.Equal(9720, root.GetProperty("input_tokens").GetInt64());
+            Assert.Equal("/v1/chat/completions", root.GetProperty("endpoint").GetString());
+            Assert.EndsWith("Z", root.GetProperty("started_at").GetString());
+        }
+    }
+
+    [Fact]
+    public async Task Output_tokens_is_null_when_it_is_unknown()
+    {
+        var (bw, h) = Client();
         using (bw)
         {
             var t = bw.Track("gpt-5.6-sol", inputTokens: 9720);
-            t.Done();                              // vi kender dem ikke
+            t.Done();                              // we do not know them
             await bw.FlushAsync();
 
-            var patch = h.KaldTil("/v1/calls/c_", "PATCH");
+            var patch = h.CallsTo("/v1/calls/c_", "PATCH");
             Assert.NotEmpty(patch);
             using var d = JsonDocument.Parse(patch[patch.Count - 1].Body);
             Assert.True(d.RootElement.TryGetProperty("output_tokens", out var v),
-                        "feltet blev helt udeladt");
+                        "the field was dropped entirely");
             Assert.Equal(JsonValueKind.Null, v.ValueKind);
         }
     }
 
     [Fact]
-    public async Task Output_tokens_nul_bliver_sendt_som_nul()
+    public async Task Output_tokens_zero_is_sent_as_zero()
     {
-        // Nul er et gyldigt maalt tal. Vi maa ikke lave det om til fravaer.
-        var (bw, h) = Klient();
+        // Zero is a valid measured number. We must not turn it into absence.
+        var (bw, h) = Client();
         using (bw)
         {
             var t = bw.Track("gpt-5.6-sol", inputTokens: 9720);
             t.Done(outputTokens: 0);
             await bw.FlushAsync();
 
-            var patch = h.KaldTil("/v1/calls/c_", "PATCH");
+            var patch = h.CallsTo("/v1/calls/c_", "PATCH");
             using var d = JsonDocument.Parse(patch[patch.Count - 1].Body);
             Assert.Equal(0, d.RootElement.GetProperty("output_tokens").GetInt64());
         }
     }
 
     [Fact]
-    public async Task Advice_udelader_output_tokens_naar_de_ikke_er_oplyst()
+    public async Task Advice_omits_output_tokens_when_they_are_not_given()
     {
-        var (bw, h) = Klient();
+        var (bw, h) = Client();
         using (bw)
         {
-            h.Svar["/v1/should-i-batch"] = "{\"verdict\":\"run_batch\"}";
+            h.Responses["/v1/should-i-batch"] = "{\"verdict\":\"run_batch\"}";
             Assert.True(await bw.ShouldBatchAsync("gpt-5.6-sol",
                 new AdviceOptions { MaxWait = "15m" }));
 
-            var sti = h.KaldTil("/v1/should-i-batch")[0].Path;
-            Assert.DoesNotContain("output_tokens", sti, StringComparison.Ordinal);
-            Assert.Contains("max_wait=15m", sti, StringComparison.Ordinal);
+            var path = h.CallsTo("/v1/should-i-batch")[0].Path;
+            Assert.DoesNotContain("output_tokens", path, StringComparison.Ordinal);
+            Assert.Contains("max_wait=15m", path, StringComparison.Ordinal);
 
-            // Positiv kontrol paa selve query-bygningen.
+            // Positive control on the query building itself.
             (await bw.AdviceAsync("gpt-5.6-sol", new AdviceOptions { OutputTokens = 4519 }))?.Dispose();
-            var alle = h.KaldTil("/v1/should-i-batch");
-            Assert.Contains("output_tokens=4519", alle[alle.Count - 1].Path,
+            var everything = h.CallsTo("/v1/should-i-batch");
+            Assert.Contains("output_tokens=4519", everything[everything.Count - 1].Path,
                             StringComparison.Ordinal);
         }
     }
 
     [Fact]
-    public async Task Spoolet_maaling_har_ogsaa_null()
+    public async Task A_spooled_measurement_also_keeps_null()
     {
-        // Nullet skal ogsaa overleve turen over disken.
-        var sti = Udstyr.TempSti();
+        // The null must also survive the trip to disk.
+        var path = Harness.TempPath();
         using var bw = new BatchwatchClient(new BatchwatchOptions
         {
-            BaseUrl = Udstyr.LukketPort(),
+            BaseUrl = Harness.ClosedPort(),
             Token = "tk_test",
             Timeout = TimeSpan.FromMilliseconds(500),
-            SpoolPath = sti,
+            SpoolPath = path,
         });
         var t = bw.Track("gpt-5.6-sol", inputTokens: 9720);
         t.Done();
         await bw.FlushAsync();
 
-        var poster = Udstyr.Linjer(sti);
-        Assert.Single(poster);
+        var records = Harness.Lines(path);
+        Assert.Single(records);
         Assert.Equal(JsonValueKind.Null,
-                     poster[0].RootElement.GetProperty("output_tokens").ValueKind);
+                     records[0].RootElement.GetProperty("output_tokens").ValueKind);
     }
 }
 
 /// <summary>
-/// Listen over tilladte felter er intern. Testen skal kunne se den uden at
-/// den bliver en del af det offentlige API.
+/// The list of allowed fields is internal. The test needs to see it without
+/// it becoming part of the public API.
 /// </summary>
-internal static class BatchwatchClientTilgang
+internal static class BatchwatchClientAccess
 {
-    public static bool ErTilladt(string felt) => BatchwatchClient.TilladteFelter.Contains(felt);
+    public static bool IsAllowed(string field) => BatchwatchClient.AllowedFields.Contains(field);
 }

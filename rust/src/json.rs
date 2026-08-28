@@ -65,6 +65,16 @@ impl Value {
         }
     }
 
+    /// Kommatalsvaerdien, hvis dette er et tal (float eller heltal - serveren
+    /// kan svare med begge). Bruges til de citerede percentiler i #101.
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Value::Float(f) => Some(*f),
+            Value::Int(n) => Some(*n as f64),
+            _ => None,
+        }
+    }
+
     /// Antal elementer i et array, ellers `None`.
     pub fn as_array(&self) -> Option<&[Value]> {
         match self {

@@ -121,6 +121,11 @@ public final class Tracking {
         }
         double slut = System.currentTimeMillis() / 1000.0;
 
+        // Udfaldsmaalingen (#101): det seneste raad for DENNE model, haeftet paa
+        // afslutningen. Intet raad -> tom map -> felterne udelades helt.
+        Map<String, Object> raad = Fields.udfaldsfelter(
+                bw.hentRaad(String.valueOf(krop.get("model"))));
+
         bw.iBaggrunden(() -> {
             // Vent kort paa at id'et lander fra start-kaldet.
             ventPaaId();
@@ -141,6 +146,7 @@ public final class Tracking {
             if (ttfbMs != null) {
                 fuld.put("ttfb_ms", ttfbMs);
             }
+            fuld.putAll(raad);
 
             if (id2 != null) {
                 try {
@@ -149,6 +155,7 @@ public final class Tracking {
                     patch.put("output_tokens", outputTokens);
                     patch.put("ttfb_ms", ttfbMs);
                     patch.put("ended_at", Fields.iso(slut));
+                    patch.putAll(raad);
                     bw.kald("/v1/calls/" + id2, "PATCH", Fields.rens(patch), null);
                     return;
                 } catch (RuntimeException e) {

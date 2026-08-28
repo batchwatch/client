@@ -55,11 +55,83 @@ const spoolInterval = 60 * time.Second
 //
 // This is the Go twin of _rens / rens; the same seven-plus-source allowlist as
 // the Python and TypeScript clients.
+//
+// The last four (acted_verdict, deadline_s, quoted_p50_s, quoted_p90_s) are the
+// verdict-accuracy measurement (#101): the advice we ourselves gave, attached
+// to the later completion so the SERVER can compare its measured duration to
+// what we quoted. All numbers and a decision we made - no new PII.
 var TilladteFelter = map[string]bool{
 	"provider": true, "model": true, "mode": true, "endpoint": true,
 	"requests": true, "input_tokens": true, "output_tokens": true,
 	"started_at": true, "ended_at": true, "status": true,
 	"ttfb_ms": true, "source": true,
+	"acted_verdict": true, "deadline_s": true,
+	"quoted_p50_s": true, "quoted_p90_s": true,
+}
+
+// raad (advice) is the advice we gave for one model, kept for the later
+// completion (#101).
+type raad struct {
+	actedVerdict bool
+	deadlineS    any // float64 seconds, or nil if we could not parse maxWait
+	quotedP50S   any // float64, or nil if the server did not quote it
+	quotedP90S   any
+}
+
+// sekunder translates a maxWait into seconds, or nil if we cannot read it.
+//
+// The caller usually writes "15m", "1h", "30s" or "2d" - the same language
+// /v1/should-i-batch itself accepts. A bare number is read as seconds. If we
+// cannot read it we send nothing rather than a guess (rule #30).
+func sekunder(maxWait string) any {
+	s := strings.ToLower(strings.TrimSpace(maxWait))
+	if s == "" {
+		return nil
+	}
+	faktor := map[byte]float64{'s': 1, 'm': 60, 'h': 3600, 'd': 86400}
+	tal := s
+	mult := 1.0
+	if m, ok := faktor[s[len(s)-1]]; ok {
+		tal = s[:len(s)-1]
+		mult = m
+	}
+	f, err := strconv.ParseFloat(strings.TrimSpace(tal), 64)
+	if err != nil {
+		return nil
+	}
+	return f * mult
+}
+
+// tal reads a numeric field from a server response as a float64, or nil if it
+// is absent or not a number - so a missing percentile is omitted, never a
+// fabricated zero (rule #30).
+func tal(v any) any {
+	if f, ok := v.(float64); ok {
+		return f
+	}
+	return nil
+}
+
+// udfaldsfelter returns the fields from a stored advice that may be attached to
+// a completion (#101). Only non-nil values are included: a missing percentile
+// or deadline is DROPPED - we never invent a zero (rule #30). With no advice
+// the result is empty, so nothing is attached.
+func udfaldsfelter(r *raad) map[string]any {
+	out := map[string]any{}
+	if r == nil {
+		return out
+	}
+	out["acted_verdict"] = r.actedVerdict
+	if r.deadlineS != nil {
+		out["deadline_s"] = r.deadlineS
+	}
+	if r.quotedP50S != nil {
+		out["quoted_p50_s"] = r.quotedP50S
+	}
+	if r.quotedP90S != nil {
+		out["quoted_p90_s"] = r.quotedP90S
+	}
+	return out
 }
 
 // Int returns a pointer to i. Use it for token counts: a nil *int means
@@ -125,6 +197,14 @@ type Batchwatch struct {
 	spoolMu   sync.Mutex
 	spoolLast time.Time
 	spoolBusy bool
+
+	// raadMu guards raadene, the last advice per model (#101). When
+	// ShouldBatch answers we record here what we recommended plus the quoted
+	// percentiles, so the NEXT completion of the same model can attach them.
+	// The correlation is a documented approximation: last-advice-per-model,
+	// not per-job.
+	raadMu  sync.Mutex
+	raadene map[string]*raad
 }
 
 func envDefault(name, fallback string) string {
@@ -397,14 +477,45 @@ func (bw *Batchwatch) ShouldBatch(ctx context.Context, model string, a Advice) b
 	if r == nil {
 		return a.Fallback
 	}
+	var svar bool
 	switch r["verdict"] {
 	case "run_batch":
-		return true
+		svar = true
 	case "run_sync", "batch_at":
-		return false
+		svar = false
 	default:
-		return a.Fallback
+		svar = a.Fallback
 	}
+	bw.huskRaad(model, svar, a.MaxWait, r)
+	return svar
+}
+
+// huskRaad records the advice we just gave for THIS model (#101). Only numbers
+// and our own decision land here - no caller data. The quoted percentiles come
+// from the server response; if one is missing we store nil and simply do not
+// attach it (rule #30: no invented zero).
+func (bw *Batchwatch) huskRaad(model string, actedVerdict bool, maxWait string, svar map[string]any) {
+	r := &raad{
+		actedVerdict: actedVerdict,
+		deadlineS:    sekunder(maxWait),
+		quotedP50S:   tal(svar["p50_s"]),
+		quotedP90S:   tal(svar["p90_s"]),
+	}
+	bw.raadMu.Lock()
+	if bw.raadene == nil {
+		bw.raadene = map[string]*raad{}
+	}
+	bw.raadene[model] = r
+	bw.raadMu.Unlock()
+}
+
+// hentRaad returns the most recent advice for a model, or nil. The
+// approximation is last-advice-per-model: the newest ShouldBatch attaches to
+// the next completion of the same model.
+func (bw *Batchwatch) hentRaad(model string) *raad {
+	bw.raadMu.Lock()
+	defer bw.raadMu.Unlock()
+	return bw.raadene[model]
 }
 
 // ------------------------------------------------------------------- maaling

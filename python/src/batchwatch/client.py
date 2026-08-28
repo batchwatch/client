@@ -71,11 +71,43 @@ ID_VENT_S = 3.0
 
 # Feltnavne der maa forlade maskinen. Alt andet findes ikke i kroppen.
 # Testen test_no_content.py holder listen fast.
+#
+# De fire sidste (acted_verdict, deadline_s, quoted_p50_s, quoted_p90_s) er
+# udfaldsmaalingen (#101): raadet vi selv gav, haeftet paa den senere
+# afslutning saa SERVEREN kan sammenholde sin egen maalte varighed med hvad
+# vi lovede. Alt er tal og en beslutning vi selv traf - ingen ny PII.
 TILLADTE_FELTER = frozenset([
     "provider", "model", "mode", "endpoint", "requests",
     "input_tokens", "output_tokens", "started_at", "ended_at",
     "status", "ttfb_ms", "source",
+    "acted_verdict", "deadline_s", "quoted_p50_s", "quoted_p90_s",
 ])
+
+
+def _sekunder(max_wait):
+    """Oversaet et max_wait til sekunder, eller None hvis vi ikke kan.
+
+    Kalderen skriver typisk "15m", "1h", "30s" eller "2d" - samme sprog som
+    ``/v1/should-i-batch`` selv tager imod. Et blankt tal laeses som sekunder.
+    Kan vi ikke tyde det, sender vi hellere ingenting end et gaet (regel #30).
+    """
+    if max_wait is None:
+        return None
+    if isinstance(max_wait, (int, float)):
+        return float(max_wait)
+    s = str(max_wait).strip().lower()
+    if not s:
+        return None
+    faktor = {"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
+    enhed = s[-1]
+    if enhed in faktor:
+        tal, mult = s[:-1], faktor[enhed]
+    else:
+        tal, mult = s, 1.0
+    try:
+        return float(tal) * mult
+    except ValueError:
+        return None
 
 
 def _standard_spool():
@@ -117,6 +149,12 @@ class Batchwatch:
                       "(/v1/calls/complete kraever en noegle)")
         self._spool_sidst = 0.0
         self._spool_laas = threading.Lock()
+        # Sidste raad pr. model (#101). Naar should_batch svarer, gemmer vi
+        # her hvad vi anbefalede + de citerede percentiler, saa den NAESTE
+        # afslutning for samme model kan haefte dem paa. Korrelationen er en
+        # dokumenteret tilnaermelse: seneste-raad-pr-model, ikke pr-job.
+        self._raad = {}
+        self._raad_laas = threading.Lock()
 
     # ---------------------------------------------------------------- kerne
 
@@ -220,10 +258,37 @@ class Batchwatch:
             return default
         v = r.get("verdict")
         if v == "run_batch":
-            return True
-        if v in ("run_sync", "batch_at"):
-            return False
-        return default
+            svar = True
+        elif v in ("run_sync", "batch_at"):
+            svar = False
+        else:
+            svar = default
+        self._husk_raad(model, svar, max_wait, r)
+        return svar
+
+    def _husk_raad(self, model, acted_verdict, max_wait, svar):
+        """Gem det raad vi lige gav for DENNE model (#101).
+
+        Kun tal og vores egen beslutning ender her - intet brugerdata. De
+        citerede percentiler tages fra serverens svar; mangler et af dem,
+        gemmer vi None og haefter det simpelthen ikke paa (regel #30: vi
+        opfinder ikke et nul).
+        """
+        raad = {
+            "acted_verdict": acted_verdict,
+            "deadline_s": _sekunder(max_wait),
+            "quoted_p50_s": svar.get("p50_s"),
+            "quoted_p90_s": svar.get("p90_s"),
+        }
+        with self._raad_laas:
+            self._raad[model] = raad
+
+    def _hent_raad(self, model):
+        """Det seneste raad for en model, eller None. Tilnaermelsen er
+        seneste-raad-pr-model: det nyeste should_batch haefter paa den
+        naeste afslutning af samme model."""
+        with self._raad_laas:
+            return self._raad.get(model)
 
     # -------------------------------------------------------- abonnement
 
@@ -396,6 +461,10 @@ class _Sporing:
         self._afsluttet = True
         slut = time.time()
 
+        # Udfaldsmaalingen (#101): det seneste raad for DENNE model, haeftet
+        # paa afslutningen. Ingen raad -> tomt -> felterne udelades helt.
+        raad = _udfaldsfelter(self.bw._hent_raad(self.krop.get("model")))
+
         def send():
             # Vent kort paa at id'et lander fra start-kaldet.
             frist = time.time() + ID_VENT_S
@@ -407,11 +476,12 @@ class _Sporing:
                          "started_at": _iso(self._t0), "ended_at": _iso(slut)})
             if ttfb_ms is not None:
                 fuld["ttfb_ms"] = ttfb_ms
+            fuld.update(raad)
             if self.id:
                 try:
-                    self.bw._kald("/v1/calls/%s" % self.id, "PATCH", _rens({
+                    self.bw._kald("/v1/calls/%s" % self.id, "PATCH", _rens(dict({
                         "status": status, "output_tokens": output_tokens,
-                        "ttfb_ms": ttfb_ms, "ended_at": _iso(slut)}))
+                        "ttfb_ms": ttfb_ms, "ended_at": _iso(slut)}, **raad)))
                     return
                 except Exception as e:                            # noqa: BLE001
                     # Serveren har allerede starten. En spoolet genindsendelse
@@ -433,6 +503,20 @@ class _Sporing:
     def failed(self, status="failed"):
         """Record the job as not completed. An unfinished wait is not a wait."""
         self.done(status=status)
+
+
+def _udfaldsfelter(raad):
+    """De felter fra et gemt raad der maa haeftes paa en afslutning (#101).
+
+    Kun ikke-None vaerdier kommer med: mangler en percentil eller en frist,
+    UDELADES feltet helt - vi opfinder ikke et nul (regel #30). Uden raad
+    overhovedet er resultatet en tom dict, saa ingenting haeftes paa.
+    """
+    if not raad:
+        return {}
+    felter = ("acted_verdict", "deadline_s", "quoted_p50_s", "quoted_p90_s")
+    return {k: raad[k] for k in felter
+            if raad.get(k) is not None}
 
 
 def _rens(krop):

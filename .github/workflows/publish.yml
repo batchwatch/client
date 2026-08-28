@@ -1,0 +1,268 @@
+# Udgiv-paa-tag · publicerer klient-SDK'erne til deres registre naar en
+# semver-tag skubbes (fx `v0.1.0`).
+#
+# INTET udgives foer Andreas saetter secrets. HVER udgivelses-job er portet paa
+# sin egen registry-token (gate-jobbet nedenfor + `needs.gate.outputs.*`), saa
+# workflowet er
+# INERT indtil en token er sat: uden token springer jobbet rent over, det fejler
+# ikke. Foerste rigtige udgivelse er en menneske-beslutning, ikke en automatik.
+#
+# Go er foerst og er det ene job der er ubetinget: Go-moduler udgives paa selve
+# tagget (ingen konto, ingen token). De oevrige er ekte udgivelser bag en token.
+#
+# Java og C++ har ingen enkelt standard-tag-udgivelse og har derfor BEVIDST intet
+# job her - se `# skipped:`-noterne til sidst. Fuld dokumentation:
+# docs/packaging-publish.md.
+#
+# Repo-agnostisk hvor muligt (${{ github.repository }}), saa det virker uaendret
+# naar traeet en dag lander i det offentlige repo (#93).
+#
+# PATH LAYOUT (#153). This workflow file ships INTO the public `batchwatch/client`
+# repo (see the banner in docs/packaging-publish.md), where the public-repo tree
+# places each client SDK at the REPO ROOT as `<lang>/` -- NOT under `clients/`.
+# That is the layout `scripts/stage-public-clients.sh` produces and the layout
+# `docs/public-client-repo.md` pins. Every `working-directory:` below is therefore
+# the ROOT-relative `<lang>` path the public repo checks out, not `clients/<lang>`.
+# Wiring an operator must complete before the first tag: docs/publish-staging-wiring.md.
+
+# STILL ON GITHUB-HOSTED RUNNERS, DELIBERATELY.
+#
+# ci.yml, deploy.yml, clients.yml, nightly.yml and backup.yml all moved to the
+# self-hosted lab01 runner when the account's included Actions minutes ran out.
+# This file did not, and the reason is that its jobs need go, rust, ruby and
+# python toolchains that CT102 does not have - only python3 is preinstalled
+# there, and setup-python@v5 is already known to fail on that Debian image.
+# setup-go and the rust toolchain action would probably work; ruby/setup-ruby
+# on Debian is the doubtful one.
+#
+# Moving them blind would trade a publish path that is PAUSED for one that is
+# BROKEN, and the difference only shows up the first time someone cuts a
+# release. This workflow fires on tags only, so nothing is blocked in the
+# meantime, and the hosted quota resets on the 1st.
+#
+# To finish it: migrate one job at a time behind a test tag, verifying each
+# toolchain on the runner first. See reference: the runner is CT102 on lab01.
+
+name: Publish (on tag)
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+# Udgivelse laeser kun koden ud; ingen job skriver tilbage til repoet.
+permissions:
+  contents: read
+
+jobs:
+  # ----------------------------------------------------------------- gate
+  # Hvilke registre har en token PAA DEN HER UDRULNING?
+  #
+  # HVORFOR DET HER JOB FINDES. Hvert udgivelses-job stod foer med
+  # `if: ${{ secrets.X != '' }}` direkte. Det ligner det aabenlyse, og det
+  # er ugyldigt: `secrets` er IKKE en tilgaengelig kontekst i et `if:` paa
+  # JOB-niveau. GitHub afviser hele filen med "Unrecognized named-value:
+  # 'secrets'", og en fil der ikke kan laeses fejler ved HVERT push - ogsaa
+  # paa grene, og ogsaa selvom triggeren her kun er tags. Maalt: seks
+  # roede koersler i traek paa main, alle 0 sekunder, alle "No jobs were
+  # run".
+  #
+  # `secrets` MAA laeses i `env:` paa et step. Saa det sker her een gang,
+  # og resultatet gives videre som almindelige outputs, som `if:` gerne maa
+  # laese. ${VAR:+true} giver "true" naar variablen er sat og ikke tom, og
+  # ellers den tomme streng.
+  #
+  # SELVE HENSIGTEN ER UAENDRET: intet udgives foer Andreas saetter en
+  # token. Uden token springer jobbet rent over - det fejler ikke.
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      pypi: ${{ steps.tokens.outputs.pypi }}
+      npm: ${{ steps.tokens.outputs.npm }}
+      cargo: ${{ steps.tokens.outputs.cargo }}
+      rubygems: ${{ steps.tokens.outputs.rubygems }}
+      nuget: ${{ steps.tokens.outputs.nuget }}
+    steps:
+      - id: tokens
+        env:
+          PYPI_TOKEN: ${{ secrets.PYPI_TOKEN }}
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          CARGO_TOKEN: ${{ secrets.CARGO_TOKEN }}
+          RUBYGEMS_TOKEN: ${{ secrets.RUBYGEMS_TOKEN }}
+          NUGET_TOKEN: ${{ secrets.NUGET_TOKEN }}
+        run: |
+          {
+            echo "pypi=${PYPI_TOKEN:+true}"
+            echo "npm=${NPM_TOKEN:+true}"
+            echo "cargo=${CARGO_TOKEN:+true}"
+            echo "rubygems=${RUBYGEMS_TOKEN:+true}"
+            echo "nuget=${NUGET_TOKEN:+true}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Registries with a token on this deployment:"
+          echo "  pypi=${PYPI_TOKEN:+yes} npm=${NPM_TOKEN:+yes}"                "cargo=${CARGO_TOKEN:+yes} rubygems=${RUBYGEMS_TOKEN:+yes}"                "nuget=${NUGET_TOKEN:+yes}"
+
+  # ------------------------------------------------------------------- go
+  # Go udgives PAA TAGGET alene. At skubbe en semver-tag ER udgivelsen: den
+  # foerste `go get <module-path>@vX.Y.Z` faar proxyen til at hente og cache
+  # modulet. Ingen konto, ingen token, ingen registry-push.
+  #
+  # Jobbet her PUBLICERER derfor ikke - det BEVISER at modulet er tag-klart
+  # (bygger og vet'er), saa en tag ikke udgiver et modul der ikke kompilerer.
+  # In the public repo the Go client sits at `go/` (root-relative), so the
+  # working-directory is `go`, not `clients/go`.
+  go:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: go
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.21'
+      - name: Modulet skal vaere tag-klart (build + vet)
+        run: |
+          go build ./...
+          go vet ./...
+      - name: Bekraeft at tag = udgivelse
+        run: |
+          echo "Go-modulet er tag-klart. At skubbe denne tag ($GITHUB_REF_NAME)"
+          echo "udgiver modulet: foerste 'go get <module-path>@$GITHUB_REF_NAME'"
+          echo "henter det via proxyen. Ingen registry-push noedvendig."
+
+  # --------------------------------------------------------------- python
+  # PyPI via token. Bygger en sdist + wheel og uploader med twine. Springer
+  # rent over uden PYPI_TOKEN.
+  python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: gate
+    if: needs.gate.outputs.pypi == 'true'
+    defaults:
+      run:
+        working-directory: python
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Byg sdist + wheel
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build
+      - name: Metadata-tjek foer upload
+        run: python -m twine check dist/*
+      - name: Upload til PyPI
+        env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.PYPI_TOKEN }}
+        run: python -m twine upload --non-interactive dist/*
+
+  # ----------------------------------------------------------- typescript
+  # npm via token. `dist/` er genereret og gitignored, saa `npm run build`
+  # skal koere foer publish. Springer rent over uden NPM_TOKEN.
+  typescript:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: gate
+    if: needs.gate.outputs.npm == 'true'
+    defaults:
+      run:
+        working-directory: typescript
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          registry-url: 'https://registry.npmjs.org'
+      - name: Installer + byg dist/
+        run: |
+          npm install
+          npm run build
+      - name: Publicer til npm
+        run: npm publish --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+  # ---------------------------------------------------------------- rust
+  # crates.io via token. `cargo publish` bygger og verificerer selv foer
+  # upload. Springer rent over uden CARGO_TOKEN.
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: gate
+    if: needs.gate.outputs.cargo == 'true'
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - name: Publicer til crates.io
+        run: cargo publish --token "${{ secrets.CARGO_TOKEN }}"
+
+  # ---------------------------------------------------------------- ruby
+  # RubyGems via token. `gem build` laeser versionen fra Batchwatch::VERSION.
+  # Springer rent over uden RUBYGEMS_TOKEN.
+  ruby:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: gate
+    if: needs.gate.outputs.rubygems == 'true'
+    defaults:
+      run:
+        working-directory: ruby
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.1'
+      - name: Byg gem
+        run: gem build batchwatch.gemspec
+      - name: Push til RubyGems
+        env:
+          # RubyGems laeser API-noeglen fra denne env-var (samme som en
+          # ~/.gem/credentials-linje), saa vi undgaar at skrive en fil.
+          GEM_HOST_API_KEY: ${{ secrets.RUBYGEMS_TOKEN }}
+        run: gem push batchwatch-*.gem
+
+  # --------------------------------------------------------------- dotnet
+  # NuGet via token. `dotnet pack` bygger .nupkg (+ snupkg-symboler), som
+  # `dotnet nuget push` sender. Springer rent over uden NUGET_TOKEN.
+  dotnet:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: gate
+    if: needs.gate.outputs.nuget == 'true'
+    defaults:
+      run:
+        working-directory: dotnet/src/Batchwatch
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0'
+      - name: Pak .nupkg
+        run: dotnet pack -c Release -o "${{ runner.temp }}/nupkg"
+      - name: Push til NuGet
+        run: >
+          dotnet nuget push "${{ runner.temp }}/nupkg/*.nupkg"
+          --api-key "${{ secrets.NUGET_TOKEN }}"
+          --source https://api.nuget.org/v3/index.json
+          --skip-duplicate
+
+  # ----------------------------------------------------------------- php
+  # Packagist TRAEKKER selv fra repoet naar en tag skubbes - det er en webhook
+  # paa GitHub-siden, ikke en push herfra. Der er derfor INTET php-udgiv-job:
+  # pakken (batchwatch/batchwatch) opdateres af Packagist selv saa snart repoet
+  # er registreret dér og GitHub-webhooken er sat op. Se docs/packaging-publish.md.
+
+  # ------------------------------------------------------------- skipped --
+  # skipped: java  — Maven Central kraever GPG-signering + en Sonatype/Central
+  #   namespace-verifikation (koordinaten er dev.batchwatch, ikke io.github.*),
+  #   der ikke passer i et enkelt token-baseret tag-job. Udgives manuelt naar
+  #   namespace + noegler er paa plads. Se docs/packaging-publish.md.
+  # skipped: cpp   — C++ har intet standard-pakkeregister at udgive til (ingen
+  #   crates.io/PyPI-aekvivalent; vcpkg/Conan er kurateret og kildebaseret).
+  #   Distribueres som kildekode fra repoet. Intet at automatisere.
