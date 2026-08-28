@@ -1,34 +1,34 @@
-// batchwatch-klienten.
+// The batchwatch client.
 //
-// To regler former denne fil.
+// Two rules shape this file.
 //
-// **Den fejler aldrig opad.** Er batchwatch nede, langsom eller i stykker, maa
-// kalderens batch-job ikke maerke det. Hvert netvaerkskald sker paa en
-// baggrundstraad (`std::thread`, detached) med en kort read/write-timeout paa
-// socket'en og en bundet connect, og hver fejl bliver slugt og sendt til den
-// valgfri debug-logger. Den eneste fejl der nogensinde forlader dette modul er
-// kalderens egen.
+// **It never fails upward.** If batchwatch is down, slow or broken, the
+// caller's batch job must not notice. Every network call happens on a
+// background thread (`std::thread`, detached) with a short read/write timeout on
+// the socket and a bounded connect, and every error is swallowed and sent to the
+// optional debug logger. The only error that ever leaves this module is the
+// caller's own.
 //
-// **Den sender aldrig indhold.** Prompts, svar, systemprompter, tool-kald,
-// filnavne - intet af det. Kroppen bygges fra en fast tilladelsesliste af
-// felter: provider, model, mode, endpoint, request-antal, tokental og
-// tidsstempler. Der er intet felt at putte tekst i, per konstruktion.
+// **It never sends content.** Prompts, completions, system prompts, tool calls,
+// file names - none of it. The body is built from a fixed allowlist of fields:
+// provider, model, mode, endpoint, request count, token counts and timestamps.
+// There is no field to put text in, by construction.
 //
 //     #include "batchwatch/client.hpp"
 //     using namespace batchwatch;
 //
 //     auto bw = Batchwatch::create(Options().token("tk_..."));
 //
-//     // 1) foer du sender: hoerer det her til i koeen?
+//     // 1) before you submit: does this belong in the queue?
 //     if (bw->should_batch("gpt-5.6-sol", Advice().max_wait("15m"))) {
-//         // koe det
+//         // queue it
 //     } else {
-//         // koer det synkront
+//         // run it synchronously
 //     }
 //
-//     // 2) maal det
+//     // 2) measure it
 //     auto t = bw->track("gpt-5.6-sol", TrackOpts().input_tokens(9720));
-//     // ... vent paa jobbet ...
+//     // ... wait for the job ...
 //     t->done(DoneOpts().output_tokens(4519));
 //     bw->flush();
 #ifndef BATCHWATCH_CLIENT_HPP
@@ -52,12 +52,12 @@
 
 namespace batchwatch {
 
-// En debug-logger. Kaldes ved hver slugt fejl; intet printes ellers.
+// A debug logger. Called on every swallowed error; nothing is printed otherwise.
 using Logger = std::function<void(const std::string&)>;
 
-// Et valgfrit tokental: enten et tal eller "ukendt". C++17 har std::optional,
-// men vi holder en lille eksplicit type saa API'et er selvforklarende og
-// null-vs-0-disciplinen er synlig.
+// An optional token count: either a number or "unknown". C++17 has
+// std::optional, but we keep a small explicit type so the API is
+// self-explanatory and the null-vs-0 discipline is visible.
 class OptToken {
 public:
     OptToken() : has_(false), value_(0) {}
@@ -66,8 +66,8 @@ public:
     static OptToken of(std::uint64_t v) { return OptToken(v); }
     bool has_value() const { return has_; }
     std::uint64_t value() const { return value_; }
-    // Til en JSON-krop: tallet, eller literal null. Hele token-pointer-
-    // disciplinen bor her: none -> null, of(0) -> 0.
+    // For a JSON body: the number, or literal null. The whole token-pointer
+    // discipline lives here: none -> null, of(0) -> 0.
     json::Value to_json() const {
         return has_ ? json::Value::integer(static_cast<std::int64_t>(value_))
                     : json::Value::null();
@@ -78,33 +78,33 @@ private:
     std::uint64_t value_;
 };
 
-// Opsaetning af en Batchwatch-klient. Byg med `Options()` og kaed felterne paa
-// - C++ har ingen navngivne argumenter, saa en lille builder giver den samme
-// laesbarhed som Python's keyword-argumenter.
+// Setup for a Batchwatch client. Build with `Options()` and chain the fields -
+// C++ has no named arguments, so a small builder gives the same readability as
+// Python's keyword arguments.
 class Options {
 public:
     Options() = default;
 
-    // API-noeglen. Falder tilbage til `$BATCHWATCH_TOKEN`. Valgfri for at
-    // maale, paakraevet for at genafspille en spool.
+    // The API key. Falls back to `$BATCHWATCH_TOKEN`. Optional to measure,
+    // required to replay a spool.
     Options& token(const std::string& v) { token_ = v; token_set_ = true; return *this; }
 
-    // Base-URL. Default `$BATCHWATCH_URL` ellers `https://batchwatch.dev`.
+    // Base URL. Default `$BATCHWATCH_URL` else `https://batchwatch.dev`.
     Options& base_url(const std::string& v) { base_url_ = v; base_url_set_ = true; return *this; }
 
-    // Sekunder pr. HTTP-kald. Default `$BATCHWATCH_TIMEOUT` ellers `2.0`.
+    // Seconds per HTTP call. Default `$BATCHWATCH_TIMEOUT` else `2.0`.
     Options& timeout(double secs) { timeout_ = secs; timeout_set_ = true; return *this; }
 
-    // `false` goer hvert netvaerkskald til en no-op.
+    // `false` makes every network call a no-op.
     Options& enabled(bool v) { enabled_ = v; return *this; }
 
-    // En debug-logger for slugte fejl.
+    // A debug logger for swallowed errors.
     Options& logger(Logger f) { logger_ = std::move(f); return *this; }
 
-    // Sti til spoolfilen.
+    // Path to the spool file.
     Options& spool(const std::string& path) { spool_ = path; spool_choice_ = SpoolChoice::Path; return *this; }
 
-    // Slaa spooling fra uanset alt andet.
+    // Turn spooling off regardless of everything else.
     Options& spool_disabled() { spool_choice_ = SpoolChoice::Off; return *this; }
 
 private:
@@ -123,9 +123,9 @@ private:
     SpoolChoice spool_choice_ = SpoolChoice::Unset;
 };
 
-// Query for advice() / should_batch(). Byg med `Advice()` og kaed felterne paa.
-// `output_tokens` udelades naar den ikke er sat - send det aldrig som 0 med
-// mindre du mener 0.
+// Query for advice() / should_batch(). Build with `Advice()` and chain the
+// fields. `output_tokens` is omitted when it is not set - never send it as 0
+// unless you mean 0.
 class Advice {
 public:
     Advice() = default;
@@ -135,8 +135,8 @@ public:
     Advice& input_tokens(std::uint64_t v) { input_tokens_ = OptToken::of(v); return *this; }
     Advice& output_tokens(std::uint64_t v) { output_tokens_ = OptToken::of(v); return *this; }
     Advice& max_tokens(std::uint64_t v) { max_tokens_ = OptToken::of(v); return *this; }
-    // Vaerdien should_batch() returnerer naar vi ikke kan svare. Default false
-    // = "koer det synkront".
+    // The value should_batch() returns when we cannot answer. Default false
+    // = "run it synchronously".
     Advice& fallback(bool v) { fallback_ = v; return *this; }
 
 private:
@@ -151,8 +151,8 @@ private:
     bool fallback_ = false;
 };
 
-// Opsaetning af en maaling. `input_tokens` er valgfri, saa et ukendt antal
-// bliver til `null` paa traaden.
+// Setup for a measurement. `input_tokens` is optional, so an unknown count
+// becomes `null` on the wire.
 class TrackOpts {
 public:
     TrackOpts() = default;
@@ -173,9 +173,9 @@ private:
     bool endpoint_set_ = false;
 };
 
-// Luk-opsaetning. `output_tokens` er valgfri: lad den vaere usat naar du ikke
-// kender den, saa sendes den som `null`, aldrig 0. Brug `output_tokens(0)` for
-// et eksplicit nul.
+// Close-out setup. `output_tokens` is optional: leave it unset when you do not
+// know it, so it is sent as `null`, never 0. Use `output_tokens(0)` for an
+// explicit zero.
 class DoneOpts {
 public:
     DoneOpts() = default;
@@ -193,9 +193,9 @@ private:
 
 class Tracking;
 
-// Det raad vi gav for en model, gemt til den senere afslutning (#101). En
-// manglende frist/percentil er `has_*=false` og haeftes ikke paa (regel #30).
-struct Raad {
+// The advice we gave for a model, stored for the later completion (#101). A
+// missing deadline/percentile is `has_*=false` and is not attached (rule #30).
+struct RecordedAdvice {
     bool acted_verdict = false;
     bool has_deadline = false;
     double deadline_s = 0.0;
@@ -204,71 +204,71 @@ struct Raad {
     bool has_p90 = false;
     double quoted_p90_s = 0.0;
 
-    // De felter der maa haeftes paa en afslutning: kun de satte, aldrig et
-    // opfundet nul.
-    json::Pairs udfaldsfelter() const {
-        json::Pairs ud;
-        ud.emplace_back("acted_verdict", json::Value::boolean(acted_verdict));
+    // The fields that may be attached to a completion: only the set ones, never
+    // an invented zero.
+    json::Pairs outcome_fields() const {
+        json::Pairs out;
+        out.emplace_back("acted_verdict", json::Value::boolean(acted_verdict));
         if (has_deadline) {
-            ud.emplace_back("deadline_s", json::Value::real(deadline_s));
+            out.emplace_back("deadline_s", json::Value::real(deadline_s));
         }
         if (has_p50) {
-            ud.emplace_back("quoted_p50_s", json::Value::real(quoted_p50_s));
+            out.emplace_back("quoted_p50_s", json::Value::real(quoted_p50_s));
         }
         if (has_p90) {
-            ud.emplace_back("quoted_p90_s", json::Value::real(quoted_p90_s));
+            out.emplace_back("quoted_p90_s", json::Value::real(quoted_p90_s));
         }
-        return ud;
+        return out;
     }
 };
 
-// Klienten. Hver afsendelse er ikke-blokerende og fejler aabent. Lev den som en
-// `shared_ptr<Batchwatch>` (via `create`), saa baggrundstraadene kan holde den
-// i live.
+// The client. Every submission is non-blocking and fails open. Hold it as a
+// `shared_ptr<Batchwatch>` (via `create`), so the background threads can keep it
+// alive.
 class Batchwatch : public std::enable_shared_from_this<Batchwatch> {
 public:
-    // Byg en klient. `enabled` er sand som default.
+    // Build a client. `enabled` is true by default.
     static std::shared_ptr<Batchwatch> create(const Options& o);
 
     ~Batchwatch();
 
-    // Om spooling er aktivt (token til stede og en sti valgt).
+    // Whether spooling is active (a token is present and a path is chosen).
     bool spool_active() const { return spool_ != nullptr; }
     bool enabled() const { return enabled_; }
     const std::string& token() const { return token_; }
 
-    // Vent paa udestaaende afsendelser. Kald det foer processen slutter.
+    // Wait for outstanding submissions. Call it before the process exits.
     void flush();
 
-    // Hvad koeen laver lige nu, eller null-Value hvis vi ikke kan sige det.
+    // What the queue is doing right now, or a null-Value if we cannot say.
     json::Value wait_now(const std::string& model,
                          const std::string& provider = "openai",
                          const std::string& mode = "batch");
 
-    // Hele dommen. Returnerer null-Value hvis vi ikke kan svare.
+    // The whole verdict. Returns a null-Value if we cannot answer.
     //
-    // `output_tokens` er som regel UKENDT paa dette tidspunkt - modellen
-    // bestemmer dem. Defaulten er derfor fravaer, ikke nul. At sende nul ville
-    // faa serveren til at regne besparelsen paa nul output, og output koster
-    // fem til seks gange saa meget som input: svaret ville vaere systematisk
-    // for lavt, uden at nogen kan se det. Kender du et loft, saa send
+    // `output_tokens` is usually UNKNOWN at this point - the model decides them.
+    // The default is therefore absence, not zero. Sending zero would make the
+    // server compute the saving on zero output, and output costs five to six
+    // times as much as input: the answer would be systematically too low,
+    // without anyone being able to see it. If you know a ceiling, send
     // `max_tokens`.
     json::Value advice(const std::string& model, const Advice& a);
 
-    // true/false. Ved enhver tvivl faar du din default (`a.fallback`) tilbage.
+    // true/false. On any doubt you get your default (`a.fallback`) back.
     //
-    // Vi gaetter aldrig paa kalderens vegne: kan vi ikke svare, faar kalderen
-    // sin egen forudbestemte vaerdi. Dette er det ENESTE synkrone kald i
-    // klienten.
+    // We never guess on the caller's behalf: if we cannot answer, the caller
+    // gets its own predetermined value. This is the ONLY synchronous call in the
+    // client.
     bool should_batch(const std::string& model, const Advice& a);
 
-    // Maal eet kald. Afsendelsen sker i baggrunden; returnerer med det samme.
-    // Luk maalingen med Tracking::done.
+    // Measure one call. The submission happens in the background; returns right
+    // away. Close the measurement with Tracking::done.
     std::shared_ptr<Tracking> track(const std::string& model,
                                     const TrackOpts& opts);
 
-    // Send alt der venter paa disken. Returnerer antallet accepteret. Synkron
-    // og sikker at kalde fra en shutdown-hook. Kaster aldrig.
+    // Send everything waiting on disk. Returns the number accepted. Synchronous
+    // and safe to call from a shutdown hook. Never throws.
     std::size_t flush_spool();
     std::size_t flush_spool(double timeout_s);
 
@@ -277,29 +277,32 @@ private:
 
     Batchwatch() = default;
 
-    // Eet HTTP-kald. `ok` saettes falsk ved fejl - kun de offentlige metoder
-    // sluger. Svaret parses til et objekt (null-Value ved tom krop).
+    // One HTTP call. `ok` is set false on error - only the public methods
+    // swallow. The reply is parsed into an object (null-Value on empty body).
+    // `idem` is an optional Idempotency-Key on the write paths (#30); empty =>
+    // no header.
     json::Value call(const std::string& path, const std::string& method,
-                     const json::Value* body, double timeout_s, bool& ok);
+                     const json::Value* body, double timeout_s, bool& ok,
+                     const std::string& idem = std::string());
 
-    // Koer `fn` paa en detached baggrundstraad. Fejl bliver slugt.
+    // Run `fn` on a detached background thread. Errors are swallowed.
     void background(std::function<void(std::shared_ptr<Batchwatch>)> fn);
 
-    // Kaldes fra baggrundstraaden EFTER et vellykket kald - saa ved vi at
-    // netvaerket er oppe lige nu. Hoejst een gang i minuttet.
+    // Called from the background thread AFTER a successful call - so we know the
+    // network is up right now. At most once a minute.
     void maybe_drain_spool();
 
-    // Gem en FAERDIG maaling der ikke kunne afleveres.
-    void spool_measurement(const Record& krop);
+    // Store a FINISHED measurement that could not be delivered.
+    void spool_measurement(const Record& body);
 
-    // Gem det raad vi lige gav for DENNE model (#101). Kun tal og vores egen
-    // beslutning ender her - intet brugerdata.
-    void husk_raad(const std::string& model, bool acted_verdict,
-                   const Advice& a, const json::Value& svar);
+    // Store the advice we just gave for THIS model (#101). Only numbers and our
+    // own decision end up here - no user data.
+    void remember_advice(const std::string& model, bool acted_verdict,
+                         const Advice& a, const json::Value& reply);
 
-    // Det seneste raad for en model. `found` fortaeller om der var et. Bruges af
-    // Tracking naar en maaling afsluttes.
-    Raad hent_raad(const std::string& model, bool& found);
+    // The latest advice for a model. `found` tells whether there was one. Used
+    // by Tracking when a measurement is closed.
+    RecordedAdvice recall_advice(const std::string& model, bool& found);
 
     void log(const std::string& msg) const { if (logger_) logger_(msg); }
 
@@ -310,25 +313,25 @@ private:
     Logger logger_;
     std::shared_ptr<Spool> spool_;
 
-    // Baggrundstraade, saa flush() kan vente paa dem. Ryddes op efterhaanden.
+    // Background threads, so flush() can wait for them. Cleaned up as we go.
     std::mutex threads_lock_;
     std::vector<std::thread> threads_;
 
-    // Sidste selv-toemning af spoolen. Guarder een-pr-minut.
+    // Last self-drain of the spool. Guards once-per-minute.
     std::mutex spool_last_lock_;
     double spool_last_ = 0.0;
     bool spool_last_set_ = false;
 
-    // Sidste raad pr. model (#101). Naar should_batch svarer, gemmer vi her hvad
-    // vi anbefalede + de citerede percentiler, saa den NAESTE afslutning for
-    // samme model kan haefte dem paa. Korrelationen er en dokumenteret
-    // tilnaermelse: seneste-raad-pr-model, ikke pr-job.
-    std::mutex raad_lock_;
-    std::map<std::string, Raad> raad_;
+    // Last advice per model (#101). When should_batch answers, we store here
+    // what we recommended + the quoted percentiles, so the NEXT completion for
+    // the same model can attach them. The correlation is a documented
+    // approximation: latest-advice-per-model, not per-job.
+    std::mutex advice_lock_;
+    std::map<std::string, RecordedAdvice> advice_;
 };
 
-// Delt tilstand for een maaling i luften. `id`'et fra start-kaldet landes af
-// baggrundstraaden; afslutningen venter kort paa det.
+// Shared state for one measurement in flight. The `id` from the start call is
+// landed by the background thread; the completion waits briefly for it.
 struct TrackShared {
     std::mutex id_lock;
     std::string id;
@@ -341,24 +344,22 @@ struct TrackShared {
     std::atomic<bool> finished{false};
 };
 
-// Haandtag for een maaling i luften. Returneret af Batchwatch::track. Sikker at
-// kalde done() fra enhver traad; done() er idempotent. Lev den som en
-// shared_ptr.
+// Handle for one measurement in flight. Returned by Batchwatch::track. Safe to
+// call done() from any thread; done() is idempotent. Hold it as a shared_ptr.
 class Tracking {
 public:
-    // Opdater tokental naar det foerst kendes efter afsendelsen.
+    // Update the token count when it is first known after the submission.
     void started(std::uint64_t input_tokens);
 
-    // Luk maalingen. Sikker at kalde mere end een gang; kun det foerste kald
-    // goer noget.
+    // Close the measurement. Safe to call more than once; only the first call
+    // does anything.
     //
-    // `output_tokens` bliver `null` naar den ikke er sat. Den defaultes aldrig
-    // til nul: nul er en maaling, fravaer er ikke, og serveren priser dem
-    // forskelligt med vilje.
+    // `output_tokens` becomes `null` when it is not set. It is never defaulted
+    // to zero: zero is a measurement, absence is not, and the server prices them
+    // differently on purpose.
     void done(const DoneOpts& opts = DoneOpts());
 
-    // Optag jobbet som ikke gennemfoert. En uafsluttet ventetid er ikke en
-    // ventetid.
+    // Record the job as not completed. An unfinished wait is not a wait.
     void failed(const std::string& status = "failed");
 
 private:
@@ -370,15 +371,15 @@ private:
     void signal_ready();
 
     std::shared_ptr<Batchwatch> bw_;
-    // Basiskroppen (provider/model/mode/requests/endpoint) i fast raekkefoelge.
-    json::Pairs krop_;
+    // The base body (provider/model/mode/requests/endpoint) in fixed order.
+    json::Pairs body_;
     std::mutex input_lock_;
     OptToken input_tokens_;
     double t0_ = 0.0;
     std::shared_ptr<TrackShared> shared_;
 };
 
-// Genvej der bruger en delt standard-klient, til at komme hurtigt i gang.
+// Shortcut that uses a shared default client, to get started quickly.
 std::shared_ptr<Tracking> track(const std::string& model,
                                 const TrackOpts& opts = TrackOpts());
 

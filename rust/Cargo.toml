@@ -1,6 +1,6 @@
 [package]
 name = "batchwatch"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.63"
 description = "Fail-open batchwatch client. Standard library only, no dependencies."
@@ -11,10 +11,10 @@ readme = "README.md"
 keywords = ["batchwatch", "llm", "batch", "observability"]
 categories = ["api-bindings"]
 
-# Kun standardbiblioteket. Ingen reqwest, ingen serde, ingen tokio - HTTP er
-# rullet i haanden over std::net::TcpStream og JSON i src/json.rs, praecis som
-# Go- og Java-klienterne holder sig til deres standardbiblioteker. Er der
-# nogensinde brug for en crate her, er noget gaaet galt: reducer til std.
+# Standard library only. No reqwest, no serde, no tokio - HTTP is hand-rolled
+# over std::net::TcpStream and JSON in src/json.rs, exactly the way the Go and
+# Java clients stick to their standard libraries. If a crate is ever needed
+# here, something has gone wrong: reduce back to std.
 [dependencies]
 
 [lib]

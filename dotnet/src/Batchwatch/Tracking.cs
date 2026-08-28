@@ -60,7 +60,8 @@ public sealed class Tracking : IDisposable
         try
         {
             using var r = await _bw.CallAsync("/v1/calls", HttpMethod.Post,
-                JsonSerializer.Serialize(body, JsonOpts.Default)).ConfigureAwait(false);
+                JsonSerializer.Serialize(body, JsonOpts.Default),
+                BatchwatchClient.IdemStart(body)).ConfigureAwait(false);
             await _bw.MaybeDrainSpoolAsync().ConfigureAwait(false);
             if (r is not null && r.RootElement.TryGetProperty("id", out var id))
             {
@@ -158,11 +159,14 @@ public sealed class Tracking : IDisposable
             }
 
             // The start call never reached the server. Send the whole
-            // measurement in one go rather than losing it.
+            // measurement in one go rather than losing it. The key is derived
+            // from the measurement, so a later spool replay of exactly this
+            // record carries the SAME key and is deduped (#30).
             try
             {
                 using var response = await _bw.CallAsync("/v1/calls/complete", HttpMethod.Post,
-                    JsonSerializer.Serialize(scrubbed, JsonOpts.Default)).ConfigureAwait(false);
+                    JsonSerializer.Serialize(scrubbed, JsonOpts.Default),
+                    BatchwatchClient.IdemComplete(scrubbed)).ConfigureAwait(false);
             }
             catch (Exception e)
             {

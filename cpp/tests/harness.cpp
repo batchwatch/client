@@ -1,6 +1,6 @@
-// Implementering af testudstyret: loopback-serveren, black-hole-lytteren og
-// smaahjaelperne. Se harness.hpp for hvorfor testene taler med en rigtig
-// socket i stedet for en stub.
+// Implementation of the test fixtures: the loopback server, the black-hole
+// listener and the small helpers. See harness.hpp for why the tests talk to a
+// real socket instead of a stub.
 #include "harness.hpp"
 
 #include <sys/stat.h>
@@ -21,7 +21,7 @@ using batchwatch::json::Value;
 
 namespace {
 
-// Bind en TCP-socket til 127.0.0.1:0 og returner (fd, port). fd < 0 ved fejl.
+// Bind a TCP socket to 127.0.0.1:0 and return (fd, port). fd < 0 on error.
 int bind_loopback(int& port) {
     int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
@@ -31,7 +31,7 @@ int bind_loopback(int& port) {
     std::memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = 0;  // efemer
+    addr.sin_port = 0;  // ephemeral
     if (::bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) <
         0) {
         ::close(fd);
@@ -53,14 +53,14 @@ std::string to_lower(std::string s) {
     return s;
 }
 
-// Laes en HTTP-request fra en forbundet socket: metode, sti, headere, krop.
+// Read an HTTP request from a connected socket: method, path, headers, body.
 bool read_request(int fd, std::string& method, std::string& path,
                   std::map<std::string, std::string>& headers,
                   std::string& body) {
     std::string buf;
     char tmp[4096];
     std::size_t header_end = std::string::npos;
-    // Laes indtil vi har headerne ("\r\n\r\n").
+    // Read until we have the headers ("\r\n\r\n").
     for (;;) {
         ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
         if (n <= 0) return false;
@@ -73,7 +73,7 @@ bool read_request(int fd, std::string& method, std::string& path,
     }
 
     std::string head = buf.substr(0, header_end);
-    // Foerste linje.
+    // First line.
     std::string::size_type line_end = head.find("\r\n");
     std::string status_line = head.substr(0, line_end);
     std::string::size_type sp1 = status_line.find(' ');
@@ -85,7 +85,7 @@ bool read_request(int fd, std::string& method, std::string& path,
     path = (sp2 == std::string::npos) ? status_line.substr(sp1 + 1)
                                       : status_line.substr(sp1 + 1, sp2 - sp1 - 1);
 
-    // Headere.
+    // Headers.
     std::size_t content_length = 0;
     std::string::size_type pos = line_end + 2;
     while (pos < head.size()) {
@@ -109,7 +109,7 @@ bool read_request(int fd, std::string& method, std::string& path,
         }
     }
 
-    // Body: alt efter header_end plus laes videre til content-length er naaet.
+    // Body: everything after header_end plus read on until content-length is reached.
     body = buf.substr(header_end);
     while (body.size() < content_length) {
         ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
@@ -136,7 +136,7 @@ FakeServer::FakeServer() {
 
 FakeServer::~FakeServer() {
     stop_.store(true);
-    // Poke accept-loopen ud ved at forbinde een gang.
+    // Poke the accept loop out by connecting once.
     int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd >= 0) {
         struct sockaddr_in addr;
@@ -162,14 +162,14 @@ void FakeServer::accept_loop() {
             ::close(fd);
             return;
         }
-        // Haandter hver forbindelse i en egen traad (detached), saa flere kald
-        // paa samme tid ikke serialiserer.
+        // Handle each connection in its own thread (detached), so several calls
+        // at the same time do not serialize.
         std::thread([this, fd]() { handle_conn(fd); }).detach();
     }
 }
 
 void FakeServer::handle_conn(int fd) {
-    // Kort read-timeout saa en halv-request ikke haenger traaden for evigt.
+    // Short read timeout so a half request does not hang the thread forever.
     struct timeval tv;
     tv.tv_sec = 5;
     tv.tv_usec = 0;
@@ -187,7 +187,7 @@ void FakeServer::handle_conn(int fd) {
     cap.path = path;
     cap.headers = headers;
     cap.raw = body_raw;
-    // Parse krop.
+    // Parse the body.
     bool only_ws = true;
     for (char c : body_raw) {
         if (c != ' ' && c != '\t' && c != '\n' && c != '\r') { only_ws = false; break; }
@@ -202,12 +202,12 @@ void FakeServer::handle_conn(int fd) {
         calls_.push_back(cap);
     }
 
-    // Sti uden query.
+    // Path without query.
     std::string path_only = path;
     std::string::size_type q = path.find('?');
     if (q != std::string::npos) path_only = path.substr(0, q);
 
-    // Svar: overrides foerst, ellers endpoint-standardsvar.
+    // Reply: overrides first, else the endpoint's default reply.
     Value resp_body = Value::null();
     int code = 200;
     bool matched = false;
@@ -329,8 +329,8 @@ BlackHole::BlackHole() {
         std::perror("BlackHole bind");
         std::abort();
     }
-    // Vi kalder ALDRIG accept(): opkoblinger haenger i OS-koeen praecis som en
-    // overbelastet server. Backlog er bare stor nok.
+    // We NEVER call accept(): connections hang in the OS queue exactly like an
+    // overloaded server. The backlog is just large enough.
     ::listen(listen_fd_, 64);
     url_ = "http://127.0.0.1:" + std::to_string(port);
 }
@@ -342,7 +342,7 @@ BlackHole::~BlackHole() {
 std::string closed_port() {
     int port = 0;
     int fd = bind_loopback(port);
-    if (fd >= 0) ::close(fd);  // luk med det samme, saa intet lytter
+    if (fd >= 0) ::close(fd);  // close immediately, so nothing listens
     return "http://127.0.0.1:" + std::to_string(port);
 }
 
@@ -375,7 +375,7 @@ std::vector<batchwatch::json::Pairs> lines(const std::string& path) {
         if (ok && v.is_object()) {
             out.push_back(v.pairs());
         } else {
-            fail("daarlig spool-linje: " + line);
+            fail("bad spool line: " + line);
         }
     }
     return out;

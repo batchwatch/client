@@ -4,200 +4,200 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * En lillebitte testrunner. Ingen JUnit, ingen jars fra Maven Central -
- * klienten skal kunne proeves paa den noegne JDK, praecis som den koerer.
+ * A tiny test runner. No JUnit, no jars from Maven Central - the client must be
+ * testable on the bare JDK, exactly as it runs.
  *
- * <p>Brug:
+ * <p>Usage:
  * <pre>{@code
- *   Harness h = new Harness("SuiteNavn");
- *   h.test("beskrivelse", t -> t.assertTrue(...));
- *   int kode = h.run();   // 0 = alt groent
+ *   Harness h = new Harness("SuiteName");
+ *   h.test("description", t -> t.assertTrue(...));
+ *   int code = h.run();   // 0 = all green
  * }</pre>
  */
 public final class Harness {
 
-    /** En test-blok der kan kaste for at fejle. */
+    /** A test block that may throw to fail. */
     public interface Test {
         void run(Harness t) throws Exception;
     }
 
-    private final String navn;
-    private final List<String> navne = new ArrayList<>();
-    private final List<Test> blokke = new ArrayList<>();
-    private int bestaaet = 0;
-    private int fejlet = 0;
+    private final String name;
+    private final List<String> names = new ArrayList<>();
+    private final List<Test> blocks = new ArrayList<>();
+    private int passed = 0;
+    private int failed = 0;
     private int asserts = 0;
-    private final List<String> fejl = new ArrayList<>();
+    private final List<String> failures = new ArrayList<>();
 
-    public Harness(String navn) {
-        this.navn = navn;
+    public Harness(String name) {
+        this.name = name;
     }
 
-    public void test(String navn, Test fn) {
-        navne.add(navn);
-        blokke.add(fn);
+    public void test(String name, Test fn) {
+        names.add(name);
+        blocks.add(fn);
     }
 
     public int run() {
         System.out.println();
-        System.out.println("== " + navn + " ==");
-        for (int i = 0; i < blokke.size(); i++) {
-            String tn = navne.get(i);
+        System.out.println("== " + name + " ==");
+        for (int i = 0; i < blocks.size(); i++) {
+            String tn = names.get(i);
             try {
-                blokke.get(i).run(this);
-                bestaaet++;
+                blocks.get(i).run(this);
+                passed++;
                 System.out.println("  ok    " + tn);
             } catch (Throwable e) {
-                fejlet++;
-                StackTraceElement sted = e.getStackTrace().length > 0 ? e.getStackTrace()[0] : null;
-                String hvor = (sted != null) ? " (" + sted + ")" : "";
-                fejl.add(navn + " > " + tn + ": " + e.getMessage() + hvor);
-                System.out.println("  FAIL  " + tn + ": " + e.getMessage() + hvor);
+                failed++;
+                StackTraceElement frame = e.getStackTrace().length > 0 ? e.getStackTrace()[0] : null;
+                String where = (frame != null) ? " (" + frame + ")" : "";
+                failures.add(name + " > " + tn + ": " + e.getMessage() + where);
+                System.out.println("  FAIL  " + tn + ": " + e.getMessage() + where);
             }
         }
-        System.out.printf("-- %s: %d bestaaet, %d fejlet, %d asserts --%n",
-                navn, bestaaet, fejlet, asserts);
-        return fejlet == 0 ? 0 : 1;
+        System.out.printf("-- %s: %d passed, %d failed, %d asserts --%n",
+                name, passed, failed, asserts);
+        return failed == 0 ? 0 : 1;
     }
 
-    public int bestaaetAntal() {
-        return bestaaet;
+    public int passedCount() {
+        return passed;
     }
 
-    public int fejletAntal() {
-        return fejlet;
+    public int failedCount() {
+        return failed;
     }
 
-    public int assertAntal() {
+    public int assertsCount() {
         return asserts;
     }
 
-    public List<String> fejlListe() {
-        return fejl;
+    public List<String> failureList() {
+        return failures;
     }
 
     // ----------------------------------------------------------- assertions
 
-    public void assertTrue(boolean vilkaar, String besked) {
+    public void assertTrue(boolean condition, String message) {
         asserts++;
-        if (!vilkaar) {
-            throw new AssertionError(besked != null && !besked.isEmpty() ? besked : "forventede true");
+        if (!condition) {
+            throw new AssertionError(message != null && !message.isEmpty() ? message : "expected true");
         }
     }
 
-    public void assertTrue(boolean vilkaar) {
-        assertTrue(vilkaar, null);
+    public void assertTrue(boolean condition) {
+        assertTrue(condition, null);
     }
 
-    public void assertFalse(boolean vilkaar, String besked) {
+    public void assertFalse(boolean condition, String message) {
         asserts++;
-        if (vilkaar) {
-            throw new AssertionError(besked != null && !besked.isEmpty() ? besked : "forventede false");
+        if (condition) {
+            throw new AssertionError(message != null && !message.isEmpty() ? message : "expected false");
         }
     }
 
-    public void assertFalse(boolean vilkaar) {
-        assertFalse(vilkaar, null);
+    public void assertFalse(boolean condition) {
+        assertFalse(condition, null);
     }
 
-    public void assertEquals(Object forventet, Object faktisk, String besked) {
+    public void assertEquals(Object expected, Object actual, String message) {
         asserts++;
-        boolean lig = (forventet == null) ? faktisk == null : forventet.equals(faktisk);
-        if (!lig) {
-            String p = (besked != null && !besked.isEmpty()) ? besked + " - " : "";
-            throw new AssertionError(p + "forventede " + repr(forventet) + ", fik " + repr(faktisk));
+        boolean equal = (expected == null) ? actual == null : expected.equals(actual);
+        if (!equal) {
+            String p = (message != null && !message.isEmpty()) ? message + " - " : "";
+            throw new AssertionError(p + "expected " + repr(expected) + ", got " + repr(actual));
         }
     }
 
-    public void assertEquals(Object forventet, Object faktisk) {
-        assertEquals(forventet, faktisk, null);
+    public void assertEquals(Object expected, Object actual) {
+        assertEquals(expected, actual, null);
     }
 
-    public void assertNull(Object vaerdi, String besked) {
+    public void assertNull(Object value, String message) {
         asserts++;
-        if (vaerdi != null) {
-            String p = (besked != null && !besked.isEmpty()) ? besked + " - " : "";
-            throw new AssertionError(p + "forventede null, fik " + repr(vaerdi));
+        if (value != null) {
+            String p = (message != null && !message.isEmpty()) ? message + " - " : "";
+            throw new AssertionError(p + "expected null, got " + repr(value));
         }
     }
 
-    public void assertNull(Object vaerdi) {
-        assertNull(vaerdi, null);
+    public void assertNull(Object value) {
+        assertNull(value, null);
     }
 
-    public void assertNotNull(Object vaerdi, String besked) {
+    public void assertNotNull(Object value, String message) {
         asserts++;
-        if (vaerdi == null) {
-            throw new AssertionError(besked != null && !besked.isEmpty() ? besked : "forventede ikke-null");
+        if (value == null) {
+            throw new AssertionError(message != null && !message.isEmpty() ? message : "expected non-null");
         }
     }
 
-    public void assertNotNull(Object vaerdi) {
-        assertNotNull(vaerdi, null);
+    public void assertNotNull(Object value) {
+        assertNotNull(value, null);
     }
 
-    public void assertContains(String noegleord, String haystack, String besked) {
+    public void assertContains(String needle, String haystack, String message) {
         asserts++;
-        if (haystack == null || !haystack.contains(noegleord)) {
-            String p = (besked != null && !besked.isEmpty()) ? besked + " - " : "";
-            throw new AssertionError(p + "forventede at finde '" + noegleord + "'");
+        if (haystack == null || !haystack.contains(needle)) {
+            String p = (message != null && !message.isEmpty()) ? message + " - " : "";
+            throw new AssertionError(p + "expected to find '" + needle + "'");
         }
     }
 
-    public void assertNotContains(String noegleord, String haystack, String besked) {
+    public void assertNotContains(String needle, String haystack, String message) {
         asserts++;
-        if (haystack != null && haystack.contains(noegleord)) {
-            String p = (besked != null && !besked.isEmpty()) ? besked + " - " : "";
-            throw new AssertionError(p + "forventede IKKE at finde '" + noegleord + "'");
+        if (haystack != null && haystack.contains(needle)) {
+            String p = (message != null && !message.isEmpty()) ? message + " - " : "";
+            throw new AssertionError(p + "expected NOT to find '" + needle + "'");
         }
     }
 
-    public void assertNotEmpty(java.util.Collection<?> liste, String besked) {
+    public void assertNotEmpty(java.util.Collection<?> list, String message) {
         asserts++;
-        if (liste == null || liste.isEmpty()) {
-            throw new AssertionError(besked != null && !besked.isEmpty() ? besked : "forventede ikke-tom");
+        if (list == null || list.isEmpty()) {
+            throw new AssertionError(message != null && !message.isEmpty() ? message : "expected non-empty");
         }
     }
 
-    public void assertEmpty(java.util.Collection<?> liste, String besked) {
+    public void assertEmpty(java.util.Collection<?> list, String message) {
         asserts++;
-        if (liste != null && !liste.isEmpty()) {
-            throw new AssertionError(besked != null && !besked.isEmpty() ? besked : "forventede tom");
+        if (list != null && !list.isEmpty()) {
+            throw new AssertionError(message != null && !message.isEmpty() ? message : "expected empty");
         }
     }
 
-    public void assertCount(int forventet, java.util.Collection<?> liste, String besked) {
+    public void assertCount(int expected, java.util.Collection<?> list, String message) {
         asserts++;
-        int n = (liste == null) ? 0 : liste.size();
-        if (n != forventet) {
-            String p = (besked != null && !besked.isEmpty()) ? besked + " - " : "";
-            throw new AssertionError(p + "forventede " + forventet + ", fik " + n);
+        int n = (list == null) ? 0 : list.size();
+        if (n != expected) {
+            String p = (message != null && !message.isEmpty()) ? message + " - " : "";
+            throw new AssertionError(p + "expected " + expected + ", got " + n);
         }
     }
 
-    public void assertLessThan(double graense, double faktisk, String besked) {
+    public void assertLessThan(double limit, double actual, String message) {
         asserts++;
-        if (!(faktisk < graense)) {
-            String p = (besked != null && !besked.isEmpty()) ? besked + " - " : "";
-            throw new AssertionError(p + "forventede < " + graense + ", fik " + faktisk);
+        if (!(actual < limit)) {
+            String p = (message != null && !message.isEmpty()) ? message + " - " : "";
+            throw new AssertionError(p + "expected < " + limit + ", got " + actual);
         }
     }
 
-    /** Kald og forvent en bestemt exception-klasse. */
-    public void assertThrows(Class<? extends Throwable> klasse, Runnable fn, String besked) {
+    /** Call and expect a specific exception class. */
+    public void assertThrows(Class<? extends Throwable> clazz, Runnable fn, String message) {
         asserts++;
         try {
             fn.run();
         } catch (Throwable e) {
-            if (klasse.isInstance(e)) {
+            if (clazz.isInstance(e)) {
                 return;
             }
-            String p = (besked != null && !besked.isEmpty()) ? besked + " - " : "";
-            throw new AssertionError(p + "forventede " + klasse.getSimpleName()
-                    + ", fik " + e.getClass().getSimpleName());
+            String p = (message != null && !message.isEmpty()) ? message + " - " : "";
+            throw new AssertionError(p + "expected " + clazz.getSimpleName()
+                    + ", got " + e.getClass().getSimpleName());
         }
-        String p = (besked != null && !besked.isEmpty()) ? besked + " - " : "";
-        throw new AssertionError(p + "forventede " + klasse.getSimpleName() + ", intet kastet");
+        String p = (message != null && !message.isEmpty()) ? message + " - " : "";
+        throw new AssertionError(p + "expected " + clazz.getSimpleName() + ", nothing thrown");
     }
 
     private static String repr(Object o) {

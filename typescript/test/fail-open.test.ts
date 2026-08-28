@@ -1,82 +1,83 @@
 /**
- * Det vigtigste krav: et batchwatch-udfald maa aldrig stoppe brugerens job.
+ * The most important requirement: a batchwatch outage must never stop the
+ * user's job.
  *
- * Testene koerer mod en port ingen lytter paa, og mod en socket der lytter
- * men aldrig svarer. Ingen af delene maa kunne maerkes af kalderen -
- * hverken som en undtagelse eller som en ventetid der betyder noget.
+ * The tests run against a port nobody listens on, and against a socket that
+ * listens but never answers. Neither must be noticeable to the caller -
+ * neither as an exception nor as a wait that matters.
  */
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { Batchwatch } from '../src/index.ts';
-import { FalskServer, lukketPort, SortHul } from './helper.ts';
+import { FakeServer, closedPort, BlackHole } from './helper.ts';
 
-test('track() kaster ikke naar serveren er vaek', async () => {
-  const bw = new Batchwatch({ baseUrl: await lukketPort(), timeoutMs: 500, spool: null });
+test('track() does not throw when the server is gone', async () => {
+  const bw = new Batchwatch({ baseUrl: await closedPort(), timeoutMs: 500, spool: null });
   const t = bw.track('gpt-5.6-sol', { inputTokens: 10 });
-  const resultat = 2 + 2;
+  const result = 2 + 2;
   t.done({ outputTokens: 5 });
   await bw.flush();
-  assert.equal(resultat, 4);
+  assert.equal(result, 4);
 });
 
-test('track() blokerer ikke naar serveren haenger', async () => {
-  const hul = await SortHul.start();
+test('track() does not block when the server hangs', async () => {
+  const hole = await BlackHole.start();
   try {
-    const bw = new Batchwatch({ baseUrl: hul.url, timeoutMs: 500, spool: null });
+    const bw = new Batchwatch({ baseUrl: hole.url, timeoutMs: 500, spool: null });
     const t0 = Date.now();
     const t = bw.track('gpt-5.6-sol', { inputTokens: 10 });
     t.done({ outputTokens: 5 });
-    const brugt = Date.now() - t0;
-    // Selve kaldene er synkrone og maa ikke koste noget: alt netvaerk
-    // ligger i baggrunden.
-    assert.ok(brugt < 200, `track()+done() tog ${brugt} ms`);
+    const elapsed = Date.now() - t0;
+    // The calls themselves are synchronous and must cost nothing: all the
+    // network work happens in the background.
+    assert.ok(elapsed < 200, `track()+done() took ${elapsed} ms`);
     await bw.flush();
   } finally {
-    await hul.luk();
+    await hole.close_();
   }
 });
 
-test('brugerens egen undtagelse slipper igennem measure()', async () => {
-  const bw = new Batchwatch({ baseUrl: await lukketPort(), timeoutMs: 500, spool: null });
+test('the caller\'s own exception passes through measure()', async () => {
+  const bw = new Batchwatch({ baseUrl: await closedPort(), timeoutMs: 500, spool: null });
   await assert.rejects(
     () => bw.measure('gpt-5.6-sol', { inputTokens: 10 }, async () => {
-      throw new Error('kalderens egen fejl');
+      throw new Error('the caller\'s own error');
     }),
-    /kalderens egen fejl/,
+    /the caller's own error/,
   );
   await bw.flush();
 });
 
-test('shouldBatch() giver kalderens fallback tilbage', async () => {
-  const bw = new Batchwatch({ baseUrl: await lukketPort(), timeoutMs: 500, spool: null });
+test('shouldBatch() returns the caller\'s fallback', async () => {
+  const bw = new Batchwatch({ baseUrl: await closedPort(), timeoutMs: 500, spool: null });
   assert.equal(await bw.shouldBatch('gpt-5.6-sol', { maxWait: '15m' }), false);
   assert.equal(await bw.shouldBatch('gpt-5.6-sol', { maxWait: '15m', fallback: true }), true);
 });
 
-test('shouldBatch() holder timeouten naar serveren haenger', async () => {
-  const hul = await SortHul.start();
+test('shouldBatch() holds the timeout when the server hangs', async () => {
+  const hole = await BlackHole.start();
   try {
-    const bw = new Batchwatch({ baseUrl: hul.url, timeoutMs: 500, spool: null });
+    const bw = new Batchwatch({ baseUrl: hole.url, timeoutMs: 500, spool: null });
     const t0 = Date.now();
     assert.equal(await bw.shouldBatch('gpt-5.6-sol'), false);
-    const brugt = Date.now() - t0;
-    assert.ok(brugt < 3000, `shouldBatch ventede ${brugt} ms paa en doed server`);
+    const elapsed = Date.now() - t0;
+    assert.ok(elapsed < 3000, `shouldBatch waited ${elapsed} ms on a dead server`);
   } finally {
-    await hul.luk();
+    await hole.close_();
   }
 });
 
-test('advice() og waitNow() returnerer null', async () => {
-  const bw = new Batchwatch({ baseUrl: await lukketPort(), timeoutMs: 500, spool: null });
+test('advice() and waitNow() return null', async () => {
+  const bw = new Batchwatch({ baseUrl: await closedPort(), timeoutMs: 500, spool: null });
   assert.equal(await bw.advice('gpt-5.6-sol'), null);
   assert.equal(await bw.waitNow('gpt-5.6-sol'), null);
 });
 
-test('500 fra en server der ER der bliver ogsaa slugt', async () => {
-  const s = await FalskServer.start();
+test('a 500 from a server that IS there is also swallowed', async () => {
+  const s = await FakeServer.start();
   try {
-    s.svar['/v1'] = { error: 'boom' };
+    s.replies['/v1'] = { error: 'boom' };
     s.status['/v1'] = 500;
     const bw = new Batchwatch({ baseUrl: s.url, timeoutMs: 1000, spool: null });
     assert.equal(await bw.shouldBatch('gpt-5.6-sol'), false);
@@ -84,35 +85,35 @@ test('500 fra en server der ER der bliver ogsaa slugt', async () => {
     t.done({ outputTokens: 5 });
     await bw.flush();
   } finally {
-    await s.luk();
+    await s.close_();
   }
 });
 
-test('enabled:false sender intet', async () => {
-  const s = await FalskServer.start();
+test('enabled:false sends nothing', async () => {
+  const s = await FakeServer.start();
   try {
     const bw = new Batchwatch({ baseUrl: s.url, enabled: false, spool: null });
     const t = bw.track('gpt-5.6-sol', { inputTokens: 10 });
     t.done({ outputTokens: 5 });
     await bw.flush();
-    assert.equal(s.kald.length, 0);
+    assert.equal(s.calls.length, 0);
   } finally {
-    await s.luk();
+    await s.close_();
   }
 });
 
-test('positiv kontrol: serveren bliver ellers kaldt', async () => {
-  // Uden den her beviser testene ovenfor ingenting - en klient der aldrig
-  // sender noget ville ogsaa bestaa dem alle sammen.
-  const s = await FalskServer.start();
+test('positive control: the server does otherwise get called', async () => {
+  // Without this the tests above prove nothing - a client that never sends
+  // anything would also pass all of them.
+  const s = await FakeServer.start();
   try {
     const bw = new Batchwatch({ baseUrl: s.url, timeoutMs: 2000, spool: null });
     const t = bw.track('gpt-5.6-sol', { inputTokens: 10 });
     t.done({ outputTokens: 5 });
     await bw.flush();
-    assert.ok(s.kaldTil('/v1/calls', 'POST').length > 0, 'ingen POST /v1/calls');
-    assert.ok(s.kaldTil('/v1/calls/c_', 'PATCH').length > 0, 'ingen PATCH');
+    assert.ok(s.callsTo('/v1/calls', 'POST').length > 0, 'no POST /v1/calls');
+    assert.ok(s.callsTo('/v1/calls/c_', 'PATCH').length > 0, 'no PATCH');
   } finally {
-    await s.luk();
+    await s.close_();
   }
 });

@@ -44,7 +44,9 @@ the call.
 **It never sends content.** No prompts, no completions, no file names. The
 body is built from one allowlist — provider, model, mode, endpoint, request
 count, token counts, timestamps, status — and everything else is dropped by a
-single function (`_rens` / `rens` / `Rens`) on the way out. Each package has
+single function - `_scrub` in Python, `Scrub` in Go, `clean` in TypeScript,
+`sanitize` in PHP, Ruby and Java, `strip` in Rust and C++ - on the way out.
+Each package has
 a test that asserts this on what the server actually received, with a
 positive control so it cannot pass by sending nothing at all.
 

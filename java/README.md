@@ -73,7 +73,7 @@ There is a test against a dead port and a hung socket.
 **It never sends content.** No prompts, no completions, no file names. The body
 is built from one allowlist — provider, model, mode, endpoint, request count,
 token counts, timestamps, status, ttfb, source — and everything else is dropped
-by a single function (`Client.rens`) on the way out. There is a test that
+by a single function (`Client.sanitize`) on the way out. There is a test that
 asserts this on what the server actually received, with a positive control so
 it cannot pass by sending nothing at all.
 

@@ -8,63 +8,67 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Konstanter og fri-funktioner for batchwatch-klienten: tilladelseslisten,
- * {@link #rens}, {@link #iso} og default-vaerdier fra miljoevariabler.
+ * Constants and free functions for the batchwatch client: the allowlist,
+ * {@link #sanitize}, {@link #iso} and default values from environment
+ * variables.
  *
- * <p>De ligger samlet her fordi baade {@link Client} og {@link Spool} deler
- * nogle af dem ({@link #MAX_BATCH}/{@link #MAX_BYTES}) - een fil undgaar en
- * cirkulaer afhaengighed, praecis som {@code functions.php} i PHP-klienten.
+ * <p>They live together here because both {@link Client} and {@link Spool}
+ * share some of them ({@link #MAX_BATCH}/{@link #MAX_BYTES}) - one file avoids
+ * a circular dependency, exactly like {@code functions.php} in the PHP client.
  */
 final class Fields {
 
     private Fields() {
     }
 
-    static final String VERSION = "0.1.0";
+    static final String VERSION = "0.2.0";
 
-    /** Hvor ofte vi hoejst proever at toemme spoolen af os selv (sekunder). */
+    /** How often at most we try to drain the spool on our own (seconds). */
     static final double SPOOL_INTERVAL_S = 60.0;
 
     /**
-     * Hvor laenge afslutningen venter paa at start-kaldets id lander (sekunder).
-     * Kun baggrundstraaden venter - kalderen er for laengst videre.
+     * How long the completion waits for the start call's id to land (seconds).
+     * Only the background thread waits - the caller is long gone.
      */
-    static final double ID_VENT_S = 3.0;
+    static final double ID_WAIT_S = 3.0;
 
-    /** Serverens loft paa een POST /v1/calls/complete. */
+    /** The server's cap on a single POST /v1/calls/complete. */
     static final int MAX_BATCH = 500;
 
     /**
-     * Loft paa spoolfilen. Er batchwatch nede i en uge, skal en travl pipeline
-     * ikke fylde brugerens disk op. Naar loftet er naaet, tabes maalingen - og
-     * det er det rigtige valg: hans maskine er ikke vores lager.
+     * Cap on the spool file. If batchwatch is down for a week, a busy pipeline
+     * must not fill the user's disk. Once the cap is reached, the measurement
+     * is dropped - and that is the right choice: their machine is not our
+     * storage.
      */
     static final long MAX_BYTES = 5L * 1024 * 1024;
 
     /**
-     * Feltnavne der maa forlade maskinen. Alt andet findes ikke i kroppen.
-     * Testen TestNoContent holder listen fast. Samme felter som Python-,
-     * Ruby-, PHP-, TypeScript- og .NET-klienterne.
+     * Field names that may leave the machine. Everything else is not in the
+     * body. The TestNoContent test pins the list. Same fields as the Python,
+     * Ruby, PHP, TypeScript and .NET clients.
      *
-     * <p>De fire sidste (acted_verdict, deadline_s, quoted_p50_s, quoted_p90_s)
-     * er udfaldsmaalingen (#101): raadet vi selv gav, haeftet paa den senere
-     * afslutning saa SERVEREN kan sammenholde sin egen maalte varighed med hvad
-     * vi lovede. Alt er tal og en beslutning vi selv traf - ingen ny PII.
+     * <p>The last four (acted_verdict, deadline_s, quoted_p50_s, quoted_p90_s)
+     * are the outcome measurement (#101): the advice we gave ourselves, attached
+     * to the later completion so the SERVER can compare its own measured
+     * duration with what we promised. Everything is numbers and a decision we
+     * made ourselves - no new PII.
      */
-    static final Set<String> TILLADTE_FELTER = Set.of(
+    static final Set<String> ALLOWED_FIELDS = Set.of(
             "provider", "model", "mode", "endpoint", "requests",
             "input_tokens", "output_tokens", "started_at", "ended_at",
             "status", "ttfb_ms", "source",
             "acted_verdict", "deadline_s", "quoted_p50_s", "quoted_p90_s");
 
     /**
-     * Oversaet et max_wait til sekunder, eller null hvis vi ikke kan tyde det.
+     * Translate a max_wait to seconds, or null if we cannot parse it.
      *
-     * <p>Kalderen skriver typisk "15m", "1h", "30s" eller "2d" - samme sprog som
-     * /v1/should-i-batch selv tager imod. Et blankt tal laeses som sekunder. Kan
-     * vi ikke tyde det, sender vi hellere null end et gaet (regel #30).
+     * <p>The caller typically writes "15m", "1h", "30s" or "2d" - the same
+     * language /v1/should-i-batch itself accepts. A bare number is read as
+     * seconds. If we cannot parse it, we send null rather than a guess (rule
+     * #30).
      */
-    static Double sekunder(String maxWait) {
+    static Double seconds(String maxWait) {
         if (maxWait == null) {
             return null;
         }
@@ -72,83 +76,130 @@ final class Fields {
         if (s.isEmpty()) {
             return null;
         }
-        char enhed = s.charAt(s.length() - 1);
+        char unit = s.charAt(s.length() - 1);
         double mult;
-        String tal;
-        switch (enhed) {
-            case 's' -> { mult = 1; tal = s.substring(0, s.length() - 1); }
-            case 'm' -> { mult = 60; tal = s.substring(0, s.length() - 1); }
-            case 'h' -> { mult = 3600; tal = s.substring(0, s.length() - 1); }
-            case 'd' -> { mult = 86400; tal = s.substring(0, s.length() - 1); }
-            default -> { mult = 1; tal = s; }
+        String number;
+        switch (unit) {
+            case 's' -> { mult = 1; number = s.substring(0, s.length() - 1); }
+            case 'm' -> { mult = 60; number = s.substring(0, s.length() - 1); }
+            case 'h' -> { mult = 3600; number = s.substring(0, s.length() - 1); }
+            case 'd' -> { mult = 86400; number = s.substring(0, s.length() - 1); }
+            default -> { mult = 1; number = s; }
         }
         try {
-            return Double.parseDouble(tal.trim()) * mult;
+            return Double.parseDouble(number.trim()) * mult;
         } catch (NumberFormatException e) {
             return null;
         }
     }
 
     /**
-     * De felter fra et gemt raad der maa haeftes paa en afslutning (#101).
+     * The fields from a stored advice that may be attached to a completion
+     * (#101).
      *
-     * <p>Kun ikke-null vaerdier kommer med: mangler en percentil eller en frist,
-     * UDELADES feltet helt - vi opfinder ikke et nul (regel #30). Uden raad
-     * overhovedet er resultatet en tom map, saa ingenting haeftes paa.
+     * <p>Only non-null values come along: if a percentile or a deadline is
+     * missing, the field is OMITTED entirely - we do not invent a zero (rule
+     * #30). With no advice at all the result is an empty map, so nothing is
+     * attached.
      */
-    static Map<String, Object> udfaldsfelter(Raad raad) {
-        Map<String, Object> ud = new LinkedHashMap<>();
-        if (raad == null) {
-            return ud;
+    static Map<String, Object> outcomeFields(Advice advice) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        if (advice == null) {
+            return out;
         }
-        ud.put("acted_verdict", raad.actedVerdict());
-        if (raad.deadlineS() != null) {
-            ud.put("deadline_s", raad.deadlineS());
+        out.put("acted_verdict", advice.actedVerdict());
+        if (advice.deadlineS() != null) {
+            out.put("deadline_s", advice.deadlineS());
         }
-        if (raad.quotedP50S() != null) {
-            ud.put("quoted_p50_s", raad.quotedP50S());
+        if (advice.quotedP50S() != null) {
+            out.put("quoted_p50_s", advice.quotedP50S());
         }
-        if (raad.quotedP90S() != null) {
-            ud.put("quoted_p90_s", raad.quotedP90S());
+        if (advice.quotedP90S() != null) {
+            out.put("quoted_p90_s", advice.quotedP90S());
         }
-        return ud;
+        return out;
     }
 
     /**
-     * Fjern alt der ikke staar paa tilladelseslisten.
+     * Remove everything not on the allowlist.
      *
-     * <p>Sidste stop foer netvaerket. Selv om ingen offentlig metode tager imod
-     * fritekst, skal DENNE funktion vaere det sted man kan pege paa naar nogen
-     * spoerger "hvordan ved I at en prompt ikke kan slippe ud". Raekkefoelgen
-     * bevares (LinkedHashMap), saa en null aldrig forsvinder undervejs.
+     * <p>The last stop before the network. Even though no public method accepts
+     * free text, THIS function must be the place you can point to when someone
+     * asks "how do you know a prompt cannot get out". Order is preserved
+     * (LinkedHashMap), so a null never disappears along the way.
      */
-    static Map<String, Object> rens(Map<String, Object> krop) {
-        Map<String, Object> ud = new LinkedHashMap<>();
-        for (Map.Entry<String, Object> e : krop.entrySet()) {
-            if (TILLADTE_FELTER.contains(e.getKey())) {
-                ud.put(e.getKey(), e.getValue());
+    static Map<String, Object> sanitize(Map<String, Object> body) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        for (Map.Entry<String, Object> e : body.entrySet()) {
+            if (ALLOWED_FIELDS.contains(e.getKey())) {
+                out.put(e.getKey(), e.getValue());
             }
         }
-        return ud;
+        return out;
     }
 
     private static final DateTimeFormatter ISO =
             DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss'Z'").withZone(ZoneOffset.UTC);
 
     /**
-     * ISO-8601 UTC, sekundoploesning med et efterstillet Z - som de andre
-     * klienter. {@code ts} er sekunder siden epoch.
+     * ISO-8601 UTC, second resolution with a trailing Z - like the other
+     * clients. {@code ts} is seconds since the epoch.
      */
     static String iso(double ts) {
         return ISO.format(Instant.ofEpochSecond((long) ts));
     }
 
-    static String standardUrl() {
+    // ------------------------------------------------------------ idempotency
+    //
+    // The die-and-reflush problem: the process dies with a finished measurement
+    // on disk, starts again and replays it. If the first attempt already got
+    // through, the replay must NOT count the same job twice - a duplicate row
+    // drags the percentiles (the whole product) toward the slow tail, because
+    // the slow calls are exactly the ones that time out and get re-sent.
+    //
+    // The fix is an Idempotency-Key the server dedups on. The rule that makes it
+    // work: the key is DERIVED FROM THE MEASUREMENT, deterministically, so the
+    // replay reconstructs exactly the same key as the first attempt. A fresh key
+    // at send time (a UUID per call) would give the replay a DIFFERENT key, and
+    // nothing would be deduped. The key is a pure function of the measurement's
+    // content - the record IS its own stored key material.
+    //
+    // The scheme follows backfill.py's send(): a readable, named string built
+    // from the identifying fields; printable ASCII with no control characters.
+
+    private static String field(Map<String, Object> body, String key) {
+        Object v = (body == null) ? null : body.get(key);
+        return (v == null) ? "" : String.valueOf(v);
+    }
+
+    /** Per-record key for {@code POST /v1/calls} (the start call). */
+    static String idemStart(Map<String, Object> body) {
+        return "bw-start-" + field(body, "provider") + "-" + field(body, "model")
+                + "-" + field(body, "started_at");
+    }
+
+    /**
+     * Per-request key for {@code POST /v1/calls/complete}. Derived from the
+     * group being sent, exactly like backfill.py: a single record is just a
+     * group of one. A replay of the SAME records chunks them identically (the
+     * spool preserves order), so the same request carries the same key.
+     */
+    static String idemComplete(java.util.List<Map<String, Object>> group) {
+        if (group == null || group.isEmpty()) {
+            return null;
+        }
+        Map<String, Object> first = group.get(0);
+        Map<String, Object> last = group.get(group.size() - 1);
+        return "bw-complete-" + field(first, "provider") + "-" + field(first, "started_at")
+                + "-" + group.size() + "-" + field(last, "ended_at");
+    }
+
+    static String defaultUrl() {
         String v = System.getenv("BATCHWATCH_URL");
         return (v == null || v.isEmpty()) ? "https://batchwatch.dev" : v;
     }
 
-    static double standardTimeout() {
+    static double defaultTimeout() {
         String v = System.getenv("BATCHWATCH_TIMEOUT");
         if (v == null || v.isEmpty()) {
             return 2.0;
@@ -161,23 +212,23 @@ final class Fields {
     }
 
     /**
-     * Sentinel til spool-argumentet, saa vi kan skelne "spool ikke oplyst"
-     * (brug default) fra "spool: null" (slaa fra). Java kan ikke bruge et
-     * objekt som default-argument paa samme maade som Ruby's UNSET, men en
-     * dedikeret konstruktoer-overload klarer det - se {@link Client}. Denne
-     * streng er blot dokumentation af det default der bruges.
+     * Default for the spool argument, so we can tell "spool not supplied" (use
+     * the default) from "spool: null" (turn it off). Java cannot use an object
+     * as a default argument the way Ruby's UNSET does, but a dedicated
+     * constructor overload handles it - see {@link Client}. This string is just
+     * documentation of the default in use.
      */
-    static String standardSpool() {
+    static String defaultSpool() {
         String v = System.getenv("BATCHWATCH_SPOOL");
         if (v != null) {
-            // Tom streng slaar spoolen fra.
+            // Empty string turns the spool off.
             return v.isEmpty() ? null : v;
         }
         String tmp = System.getProperty("java.io.tmpdir");
         if (tmp == null || tmp.isEmpty()) {
             tmp = "/tmp";
         }
-        // Fjern en efterstillet separator, saa vi ikke faar en dobbelt.
+        // Remove a trailing separator, so we do not end up with a double.
         if (tmp.endsWith("/") || tmp.endsWith("\\")) {
             tmp = tmp.substring(0, tmp.length() - 1);
         }

@@ -13,28 +13,28 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 
 /**
- * On-disk spool for maalinger der ikke kunne afleveres.
+ * On-disk spool for measurements that could not be delivered.
  *
- * <p>En maaling er mest vaerd praecis naar netvaerket driller, saa det er det
- * vaerst taenkelige oejeblik at tabe en. Uafleverbare <em>faerdige</em>
- * maalinger bliver derfor lagt i en JSONL-fil og spillet af senere gennem
- * {@code POST /v1/calls/complete}.
+ * <p>A measurement is worth most precisely when the network is misbehaving, so
+ * that is the worst possible moment to lose one. Undeliverable
+ * <em>finished</em> measurements are therefore written to a JSONL file and
+ * replayed later through {@code POST /v1/calls/complete}.
  *
- * <p>Filformatet er eet JSON-objekt pr. linje, i praecis den form
- * {@code /v1/calls/complete} tager imod. Det er det samme format i Python-,
- * Ruby-, PHP-, TypeScript- og .NET-klienterne, saa en spoolfil skrevet af den
- * ene kan toemmes af den anden.
+ * <p>The file format is one JSON object per line, in exactly the shape
+ * {@code /v1/calls/complete} accepts. It is the same format in the Python,
+ * Ruby, PHP, TypeScript and .NET clients, so a spool file written by one can be
+ * flushed by another.
  *
- * <p>Genafspilning kraever en API-noegle: {@code /v1/calls/complete} tager
- * kalderens egne tidsstempler og er lukket for anonyme kaldere af den grund.
- * En klient uden token spooler derfor slet ikke - en fil ingen kan sende er
- * bare en disklaek.
+ * <p>Replay requires an API key: {@code /v1/calls/complete} takes the caller's
+ * own timestamps and is closed to anonymous callers for that reason. A client
+ * without a token therefore does not spool at all - a file no one can send is
+ * just a disk leak.
  *
- * <p>Traade er haandteret med en laas; separate processer der deler een
- * spoolfil er de ikke. At appende fra flere processer gaar naesten altid godt,
- * men to processer der toemmer den samme fil samtidig kan sende den samme
- * maaling to gange. Giv hver proces sin egen {@code BATCHWATCH_SPOOL} hvis det
- * betyder noget.
+ * <p>Threads are handled with a lock; separate processes sharing one spool file
+ * are not. Appending from several processes almost always goes fine, but two
+ * processes draining the same file at the same time can send the same
+ * measurement twice. Give each process its own {@code BATCHWATCH_SPOOL} if it
+ * matters.
  */
 public final class Spool {
 
@@ -43,11 +43,11 @@ public final class Spool {
     private final long maxBytes;
     private final Consumer<String> logger;
 
-    // Maalingerne kommer fra baggrundstraade, een pr. afsluttet kald. Uden
-    // laasen taber to samtidige afslutninger den ene af sig selv: "find enden,
-    // skriv" er ikke atomart. Set i en test med tre paa een gang: to linjer
-    // naaede frem.
-    private final ReentrantLock laas = new ReentrantLock();
+    // The measurements come from background threads, one per finished call.
+    // Without the lock two concurrent completions lose one of themselves:
+    // "find the end, write" is not atomic. Seen in a test with three at once:
+    // only two lines got through.
+    private final ReentrantLock lock = new ReentrantLock();
 
     public Spool(String path, long maxBytes, Consumer<String> logger) {
         this.path = Paths.get(path);
@@ -56,12 +56,12 @@ public final class Spool {
         this.logger = logger;
     }
 
-    /** Bekvem konstruktoer med default-loftet (5 MB) og ingen logger. */
+    /** Convenience constructor with the default cap (5 MB) and no logger. */
     public Spool(String path) {
         this(path, Fields.MAX_BYTES, null);
     }
 
-    /** Konstruktoer med et eksplicit loft, ingen logger. */
+    /** Constructor with an explicit cap, no logger. */
     public Spool(String path, long maxBytes) {
         this(path, maxBytes, null);
     }
@@ -74,171 +74,171 @@ public final class Spool {
         return pending;
     }
 
-    // ------------------------------------------------------------------ skriv
+    // ------------------------------------------------------------------ write
 
     /**
-     * Gem een faerdig maaling. Returnerer true hvis den blev gemt.
+     * Store one finished measurement. Returns true if it was stored.
      *
-     * <p>Kaster aldrig: at fejle en spool maa ikke vaere vaerre end den
-     * netvaerksfejl der udloeste spoolen.
+     * <p>Never throws: failing a spool must not be worse than the network error
+     * that triggered the spool.
      */
     public boolean append(Map<String, Object> record) {
-        laas.lock();
+        lock.lock();
         try {
-            return skrivEn(record);
+            return writeOne(record);
         } catch (Exception e) {
-            debug("batchwatch: kunne ikke spoole: " + e);
+            debug("batchwatch: could not spool: " + e);
             return false;
         } finally {
-            laas.unlock();
+            lock.unlock();
         }
     }
 
-    private boolean skrivEn(Map<String, Object> record) throws IOException {
+    private boolean writeOne(Map<String, Object> record) throws IOException {
         if (Files.exists(path) && Files.size(path) >= maxBytes) {
-            debug("batchwatch: spool er fuld (" + path + ") - maalingen tabes");
+            debug("batchwatch: spool is full (" + path + ") - the measurement is dropped");
             return false;
         }
-        Path mappe = path.getParent();
-        if (mappe != null) {
-            Files.createDirectories(mappe);
+        Path parent = path.getParent();
+        if (parent != null) {
+            Files.createDirectories(parent);
         }
-        String linje = Json.write(record);
-        // "rw" og ikke ren append: vi skal kunne LAESE den sidste byte.
-        // Slutter filen midt i en linje efter et nedbrud, skal den naeste
-        // maaling ikke limes fast paa den - saa taber vi ikke bare den halve
-        // linje, men ogsaa den hele.
+        String line = Json.write(record);
+        // "rw" and not plain append: we must be able to READ the last byte.
+        // If the file ends mid-line after a crash, the next measurement must
+        // not be glued onto it - otherwise we lose not just the half line, but
+        // the whole one too.
         try (RandomAccessFile f = new RandomAccessFile(path.toFile(), "rw")) {
-            long stoerrelse = f.length();
-            String foran = "";
-            if (stoerrelse > 0) {
-                f.seek(stoerrelse - 1);
+            long size = f.length();
+            String prefix = "";
+            if (size > 0) {
+                f.seek(size - 1);
                 if (f.read() != '\n') {
-                    foran = "\n";
+                    prefix = "\n";
                 }
             }
-            f.seek(stoerrelse);
-            // EEN skrivning. Deles den op, kan en anden skriver naa at skyde
-            // sin linje ind imellem de to halvdele.
-            byte[] bytes = (foran + linje + "\n").getBytes(StandardCharsets.UTF_8);
+            f.seek(size);
+            // ONE write. If it is split, another writer can slip its line in
+            // between the two halves.
+            byte[] bytes = (prefix + line + "\n").getBytes(StandardCharsets.UTF_8);
             f.write(bytes);
         }
-        debug("batchwatch: maaling spoolet til " + path);
+        debug("batchwatch: measurement spooled to " + path);
         return true;
     }
 
-    // ------------------------------------------------------------------- laes
+    // ------------------------------------------------------------------- read
 
     /**
-     * Flyt alt spoolet ind i pending-filen og returner det.
+     * Move everything spooled into the pending file and return it.
      *
-     * <p>Returnerer en liste af poster. En tom liste betyder at der ikke er
-     * noget at sende - ogsaa naar spoolen slet ikke kunne laeses.
+     * <p>Returns a list of records. An empty list means there is nothing to
+     * send - including when the spool could not be read at all.
      */
     public List<Map<String, Object>> take() {
-        laas.lock();
+        lock.lock();
         try {
-            return tag();
+            return takeAll();
         } catch (Exception e) {
-            debug("batchwatch: kunne ikke laese spool: " + e);
+            debug("batchwatch: could not read spool: " + e);
             return new ArrayList<>();
         } finally {
-            laas.unlock();
+            lock.unlock();
         }
     }
 
-    private List<Map<String, Object>> tag() throws IOException {
-        List<Map<String, Object>> poster = new ArrayList<>();
-        poster.addAll(laes(pending));
-        poster.addAll(laes(path));
-        if (poster.isEmpty()) {
-            return poster;
+    private List<Map<String, Object>> takeAll() throws IOException {
+        List<Map<String, Object>> records = new ArrayList<>();
+        records.addAll(readLines(pending));
+        records.addAll(readLines(path));
+        if (records.isEmpty()) {
+            return records;
         }
-        // Raekkefoelgen er med vilje: skriv pending FOER kilden fjernes. Et
-        // nedbrud midt imellem skal give dubletter, ikke tab - en dublet kan
-        // ses og filtreres fra, en tabt maaling findes ikke.
-        skriv(pending, poster);
+        // The order is deliberate: write pending BEFORE the source is removed. A
+        // crash in between must produce duplicates, not loss - a duplicate can
+        // be seen and filtered out, a lost measurement does not exist.
+        writeAll(pending, records);
         Files.deleteIfExists(path);
-        return poster;
+        return records;
     }
 
     /**
-     * Laeg poster tilbage efter en delvis eller fejlet toemning.
+     * Put records back after a partial or failed drain.
      */
     public void keep(List<Map<String, Object>> remaining) {
-        laas.lock();
+        lock.lock();
         try {
             if (remaining != null && !remaining.isEmpty()) {
-                skriv(pending, remaining);
+                writeAll(pending, remaining);
             } else {
                 Files.deleteIfExists(pending);
             }
         } catch (Exception e) {
-            debug("batchwatch: kunne ikke skrive spool tilbage: " + e);
+            debug("batchwatch: could not write spool back: " + e);
         } finally {
-            laas.unlock();
+            lock.unlock();
         }
     }
 
     /**
-     * Antal poster der venter paa disken. Bedste forsoeg, kaster aldrig.
+     * Number of records waiting on disk. Best effort, never throws.
      */
     public int size() {
-        laas.lock();
+        lock.lock();
         try {
-            return laes(pending).size() + laes(path).size();
+            return readLines(pending).size() + readLines(path).size();
         } catch (Exception e) {
-            debug("batchwatch: kunne ikke taelle spool: " + e);
+            debug("batchwatch: could not count spool: " + e);
             return 0;
         } finally {
-            laas.unlock();
+            lock.unlock();
         }
     }
 
-    // ----------------------------------------------------------------- privat
+    // ----------------------------------------------------------------- private
 
     @SuppressWarnings("unchecked")
-    private List<Map<String, Object>> laes(Path sti) throws IOException {
-        List<Map<String, Object>> ud = new ArrayList<>();
-        if (!Files.exists(sti)) {
-            return ud;
+    private List<Map<String, Object>> readLines(Path file) throws IOException {
+        List<Map<String, Object>> out = new ArrayList<>();
+        if (!Files.exists(file)) {
+            return out;
         }
-        for (String linje : Files.readAllLines(sti, StandardCharsets.UTF_8)) {
-            linje = linje.strip();
-            if (linje.isEmpty()) {
+        for (String line : Files.readAllLines(file, StandardCharsets.UTF_8)) {
+            line = line.strip();
+            if (line.isEmpty()) {
                 continue;
             }
             try {
-                Object rec = Json.read(linje);
+                Object rec = Json.read(line);
                 if (rec instanceof Map<?, ?>) {
-                    ud.add((Map<String, Object>) rec);
+                    out.add((Map<String, Object>) rec);
                 } else {
-                    debug("batchwatch: ubrugelig linje i spool sprunget over");
+                    debug("batchwatch: unusable line in spool skipped");
                 }
             } catch (RuntimeException e) {
-                // En halvskreven linje efter et nedbrud. Spring den over i
-                // stedet for at tabe resten af filen.
-                debug("batchwatch: ubrugelig linje i spool sprunget over");
+                // A half-written line after a crash. Skip it instead of losing
+                // the rest of the file.
+                debug("batchwatch: unusable line in spool skipped");
             }
         }
-        return ud;
+        return out;
     }
 
-    private void skriv(Path sti, List<Map<String, Object>> poster) throws IOException {
-        Path mappe = sti.getParent();
-        if (mappe != null) {
-            Files.createDirectories(mappe);
+    private void writeAll(Path file, List<Map<String, Object>> records) throws IOException {
+        Path parent = file.getParent();
+        if (parent != null) {
+            Files.createDirectories(parent);
         }
         StringBuilder sb = new StringBuilder();
-        for (Map<String, Object> p : poster) {
+        for (Map<String, Object> p : records) {
             sb.append(Json.write(p)).append('\n');
         }
-        Files.write(sti, sb.toString().getBytes(StandardCharsets.UTF_8));
+        Files.write(file, sb.toString().getBytes(StandardCharsets.UTF_8));
     }
 
-    private void debug(String besked) {
+    private void debug(String message) {
         if (logger != null) {
-            logger.accept(besked);
+            logger.accept(message);
         }
     }
 }

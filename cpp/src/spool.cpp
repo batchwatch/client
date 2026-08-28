@@ -1,6 +1,6 @@
-// Implementering af on-disk-spoolen. Se spool.hpp for hvorfor formatet er som
-// det er (byte-parity med de andre klienter) og hvilke nedbruds-garantier den
-// giver (dubletter, aldrig tab).
+// Implementation of the on-disk spool. See spool.hpp for why the format is the
+// way it is (byte-parity with the other clients) and which crash guarantees it
+// gives (duplicates, never loss).
 #include "batchwatch/spool.hpp"
 
 #include <sys/stat.h>
@@ -17,7 +17,7 @@ namespace batchwatch {
 
 namespace {
 
-// Filstoerrelse i bytes; 0 hvis filen ikke findes.
+// File size in bytes; 0 if the file does not exist.
 std::uint64_t file_size(const std::string& path, bool& exists) {
     struct stat st;
     if (stat(path.c_str(), &st) != 0) {
@@ -33,14 +33,14 @@ bool file_exists(const std::string& path) {
     return stat(path.c_str(), &st) == 0;
 }
 
-// Opret alle mappe-led op til `path`s foraeldre. Bedste forsoeg.
+// Create every directory level up to `path`'s parents. Best effort.
 void make_parent_dirs(const std::string& path) {
     std::string::size_type slash = path.find_last_of('/');
     if (slash == std::string::npos || slash == 0) {
         return;
     }
     std::string dir = path.substr(0, slash);
-    // Byg sti-led for sti-led.
+    // Build path level by path level.
     std::string cur;
     std::string::size_type start = 0;
     if (!dir.empty() && dir[0] == '/') {
@@ -57,7 +57,7 @@ void make_parent_dirs(const std::string& path) {
                 cur += "/";
             }
             cur += part;
-            mkdir(cur.c_str(), 0777);  // EEXIST er fint
+            mkdir(cur.c_str(), 0777);  // EEXIST is fine
         }
         if (next == std::string::npos) {
             break;
@@ -73,21 +73,21 @@ bool Spool::append(const Record& record) {
     try {
         return write_one(record);
     } catch (const std::exception& e) {
-        debug(std::string("batchwatch: kunne ikke spoole: ") + e.what());
+        debug(std::string("batchwatch: could not spool: ") + e.what());
         return false;
     } catch (...) {
-        debug("batchwatch: kunne ikke spoole (ukendt fejl)");
+        debug("batchwatch: could not spool (unknown error)");
         return false;
     }
 }
 
 bool Spool::write_one(const Record& record) {
-    // Loftet tjekkes FOER, ikke efter: den foerste (store) append lander stadig,
-    // saa en enkelt fed maaling ikke tabes paa en tom fil.
+    // The cap is checked BEFORE, not after: the first (large) append still
+    // lands, so a single fat measurement is not lost on an empty file.
     bool exists = false;
     std::uint64_t sz = file_size(path_, exists);
     if (exists && sz >= max_bytes_) {
-        debug("batchwatch: spool er fuld (" + path_ + ") - maalingen tabes");
+        debug("batchwatch: spool is full (" + path_ + ") - the measurement is dropped");
         return false;
     }
 
@@ -95,10 +95,10 @@ bool Spool::write_one(const Record& record) {
 
     std::string line = json::write(json::Value::object(record));
 
-    // Vi skal kunne LAESE den sidste byte: slutter filen midt i en linje efter
-    // et nedbrud, skal den naeste maaling ikke limes fast paa den - saa taber
-    // vi ikke bare den halve linje, men ogsaa den hele. Vi laeser sidste byte
-    // og saetter et newline foran hvis det mangler.
+    // We must be able to READ the last byte: if the file ends mid-line after a
+    // crash, the next measurement must not be glued onto it - otherwise we lose
+    // not just the half line but the whole one too. We read the last byte and
+    // prepend a newline if it is missing.
     std::string prefix;
     if (exists && sz > 0) {
         std::ifstream in(path_, std::ios::binary);
@@ -111,21 +111,21 @@ bool Spool::write_one(const Record& record) {
         }
     }
 
-    // EEN skrivning (append-mode). Deles den op, kan en anden skriver naa at
-    // skyde sin linje ind imellem de to halvdele. Mutex'en serialiserer
-    // skrivere i processen; den ene write beskytter ogsaa formen paa disken.
+    // ONE write (append mode). If it is split, another writer can slip its line
+    // in between the two halves. The mutex serializes writers in the process;
+    // the single write also protects the shape on disk.
     std::ofstream out(path_, std::ios::binary | std::ios::app);
     if (!out) {
-        debug("batchwatch: kunne ikke aabne spoolfil " + path_);
+        debug("batchwatch: could not open spool file " + path_);
         return false;
     }
     out << prefix << line << "\n";
     out.flush();
     if (!out) {
-        debug("batchwatch: skrivning til spool fejlede " + path_);
+        debug("batchwatch: write to spool failed " + path_);
         return false;
     }
-    debug("batchwatch: maaling spoolet til " + path_);
+    debug("batchwatch: measurement spooled to " + path_);
     return true;
 }
 
@@ -138,16 +138,16 @@ std::vector<Record> Spool::take() {
         if (recs.empty()) {
             return recs;
         }
-        // Raekkefoelgen er med vilje: skriv pending FOER kilden fjernes. Et
-        // nedbrud midt imellem skal give dubletter, ikke tab - en dublet kan
-        // ses og filtreres fra, en tabt maaling findes ikke.
+        // The order is deliberate: write pending BEFORE the source is removed. A
+        // crash in between must produce duplicates, not loss - a duplicate can
+        // be seen and filtered out, a lost measurement does not exist.
         write_all_records(pending_, recs);
         if (file_exists(path_)) {
             std::remove(path_.c_str());
         }
         return recs;
     } catch (...) {
-        debug("batchwatch: kunne ikke laese spool");
+        debug("batchwatch: could not read spool");
         return std::vector<Record>();
     }
 }
@@ -161,7 +161,7 @@ void Spool::keep(const std::vector<Record>& remaining) {
             std::remove(pending_.c_str());
         }
     } catch (...) {
-        debug("batchwatch: kunne ikke skrive spool tilbage");
+        debug("batchwatch: could not write spool back");
     }
 }
 
@@ -174,11 +174,11 @@ std::vector<Record> Spool::read_file(const std::string& path) {
     std::vector<Record> out;
     std::ifstream in(path, std::ios::binary);
     if (!in) {
-        return out;  // ikke fundet == ingen poster
+        return out;  // not found == no records
     }
     std::string line;
     while (std::getline(in, line)) {
-        // Trim et efterstillet '\r' (CRLF) og whitespace.
+        // Trim a trailing '\r' (CRLF) and whitespace.
         while (!line.empty() &&
                (line.back() == '\r' || line.back() == ' ' ||
                 line.back() == '\t')) {
@@ -190,7 +190,7 @@ std::vector<Record> Spool::read_file(const std::string& path) {
             ++start;
         }
         if (start >= line.size()) {
-            continue;  // tom linje
+            continue;  // empty line
         }
         std::string trimmed = line.substr(start);
         bool ok = false;
@@ -198,9 +198,9 @@ std::vector<Record> Spool::read_file(const std::string& path) {
         if (ok && v.is_object()) {
             out.push_back(v.pairs());
         } else {
-            // En halvskreven linje efter et nedbrud. Spring den over i stedet
-            // for at tabe resten af filen.
-            debug("batchwatch: ubrugelig linje i spool sprunget over");
+            // A half-written line after a crash. Skip it rather than losing the
+            // rest of the file.
+            debug("batchwatch: unusable line in spool skipped");
         }
     }
     return out;

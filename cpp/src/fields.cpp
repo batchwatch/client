@@ -1,5 +1,5 @@
-// Implementering af tilladelseslisten, `rens`, `iso` og env-defaults. Se
-// fields.hpp for hvorfor det hele bor i eet modul.
+// Implementation of the allowlist, `strip`, `iso` and env defaults. See
+// fields.hpp for why it all lives in one module.
 #include "batchwatch/fields.hpp"
 
 #include <cctype>
@@ -11,7 +11,7 @@
 namespace batchwatch {
 namespace fields {
 
-const char* const VERSION = "0.1.0";
+const char* const VERSION = "0.2.0";
 
 const char* const ALLOWED_FIELDS[16] = {
     "provider",   "model",         "mode",          "endpoint",
@@ -29,7 +29,7 @@ bool is_allowed(const std::string& name) {
     return false;
 }
 
-bool sekunder(const std::string& max_wait, double& out) {
+bool parse_seconds(const std::string& max_wait, double& out) {
     // Trim + lowercase.
     std::string s;
     s.reserve(max_wait.size());
@@ -47,22 +47,22 @@ bool sekunder(const std::string& max_wait, double& out) {
     }
 
     double mult = 1.0;
-    std::string tal = s;
+    std::string number = s;
     switch (s.back()) {
-        case 's': mult = 1.0;     tal = s.substr(0, s.size() - 1); break;
-        case 'm': mult = 60.0;    tal = s.substr(0, s.size() - 1); break;
-        case 'h': mult = 3600.0;  tal = s.substr(0, s.size() - 1); break;
-        case 'd': mult = 86400.0; tal = s.substr(0, s.size() - 1); break;
-        default:  mult = 1.0;     tal = s;                          break;
+        case 's': mult = 1.0;     number = s.substr(0, s.size() - 1); break;
+        case 'm': mult = 60.0;    number = s.substr(0, s.size() - 1); break;
+        case 'h': mult = 3600.0;  number = s.substr(0, s.size() - 1); break;
+        case 'd': mult = 86400.0; number = s.substr(0, s.size() - 1); break;
+        default:  mult = 1.0;     number = s;                          break;
     }
-    if (tal.empty()) {
+    if (number.empty()) {
         return false;
     }
     try {
-        std::size_t brugt = 0;
-        double n = std::stod(tal, &brugt);
-        if (brugt != tal.size()) {
-            return false;  // efterfoelgende skrald -> uforstaaeligt
+        std::size_t used = 0;
+        double n = std::stod(number, &used);
+        if (used != number.size()) {
+            return false;  // trailing junk -> unparseable
         }
         out = n * mult;
         return true;
@@ -71,10 +71,10 @@ bool sekunder(const std::string& max_wait, double& out) {
     }
 }
 
-json::Pairs rens(json::Pairs krop) {
+json::Pairs strip(json::Pairs body) {
     json::Pairs out;
-    out.reserve(krop.size());
-    for (auto& kv : krop) {
+    out.reserve(body.size());
+    for (auto& kv : body) {
         if (is_allowed(kv.first)) {
             out.emplace_back(std::move(kv.first), std::move(kv.second));
         }
@@ -83,8 +83,8 @@ json::Pairs rens(json::Pairs krop) {
 }
 
 std::string iso(double ts) {
-    // Fast format YYYY-MM-DDTHH:MM:SSZ. Vi bruger gmtime_r for at faa UTC uden
-    // en dato-lib; den haandterer skudaar korrekt.
+    // Fixed format YYYY-MM-DDTHH:MM:SSZ. We use gmtime_r to get UTC without a
+    // date lib; it handles leap years correctly.
     std::time_t secs = static_cast<std::time_t>(ts);
     std::tm tmv;
 #if defined(_WIN32)
@@ -99,10 +99,40 @@ std::string iso(double ts) {
     return std::string(buf);
 }
 
+// -------------------------------------------------------------- idempotency (#30)
+
+namespace {
+// Read a string field from a record, or "" if it is missing / not a string.
+std::string idem_field(const json::Pairs& body, const std::string& key) {
+    for (const auto& kv : body) {
+        if (kv.first == key && kv.second.as_str() != nullptr) {
+            return *kv.second.as_str();
+        }
+    }
+    return std::string();
+}
+}  // namespace
+
+std::string idem_start(const json::Pairs& body) {
+    return "bw-start-" + idem_field(body, "provider") + "-" +
+           idem_field(body, "model") + "-" + idem_field(body, "started_at");
+}
+
+std::string idem_complete(const std::vector<json::Pairs>& group) {
+    if (group.empty()) {
+        return std::string();
+    }
+    const json::Pairs& first = group.front();
+    const json::Pairs& last = group.back();
+    return "bw-complete-" + idem_field(first, "provider") + "-" +
+           idem_field(first, "started_at") + "-" +
+           std::to_string(group.size()) + "-" + idem_field(last, "ended_at");
+}
+
 double now_s() {
-    // Vaegur-tid (ikke monoton): tidsstemplerne skal vaere wall-clock, og
-    // spool-intervallet taaler et spring fint. timespec_get giver os
-    // sub-sekund uden en ekstra lib.
+    // Wall-clock time (not monotonic): the timestamps must be wall-clock, and
+    // the spool interval tolerates a jump fine. timespec_get gives us sub-second
+    // resolution without an extra lib.
     std::timespec ts;
     if (std::timespec_get(&ts, TIME_UTC) != 0) {
         return static_cast<double>(ts.tv_sec) +
@@ -111,7 +141,8 @@ double now_s() {
     return static_cast<double>(std::time(nullptr));
 }
 
-// Laes en miljoevariabel; sat-og-tom skelnes fra ikke-sat via `present`.
+// Read an environment variable; set-but-empty is distinguished from not-set via
+// `present`.
 static std::string get_env(const char* name, bool& present) {
     const char* v = std::getenv(name);
     if (v == nullptr) {
@@ -122,7 +153,7 @@ static std::string get_env(const char* name, bool& present) {
     return std::string(v);
 }
 
-std::string standard_url() {
+std::string default_url() {
     bool present = false;
     std::string v = get_env("BATCHWATCH_URL", present);
     if (present && !v.empty()) {
@@ -131,7 +162,7 @@ std::string standard_url() {
     return "https://batchwatch.dev";
 }
 
-double standard_timeout() {
+double default_timeout() {
     bool present = false;
     std::string v = get_env("BATCHWATCH_TIMEOUT", present);
     if (present && !v.empty()) {
@@ -144,18 +175,18 @@ double standard_timeout() {
     return 2.0;
 }
 
-std::string standard_spool(bool& has_value) {
+std::string default_spool(bool& has_value) {
     bool present = false;
     std::string v = get_env("BATCHWATCH_SPOOL", present);
     if (present) {
         if (v.empty()) {
-            has_value = false;  // tom streng slaar spoolen fra
+            has_value = false;  // empty string turns the spool off
             return std::string();
         }
         has_value = true;
         return v;
     }
-    // Ikke sat -> en fil i temp-mappen.
+    // Not set -> a file in the temp directory.
     const char* tmp = std::getenv("TMPDIR");
     std::string dir = (tmp && *tmp) ? std::string(tmp) : std::string("/tmp");
     if (!dir.empty() && dir.back() == '/') {

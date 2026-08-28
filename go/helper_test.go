@@ -34,21 +34,22 @@ type captured struct {
 }
 
 // fakeServer is a loopback HTTP server that records every request and answers
-// with a stubbed body. Configure svar/status to override the default replies.
+// with a stubbed body. Configure replies/status to override the default
+// replies.
 type fakeServer struct {
-	srv    *httptest.Server
-	URL    string
-	mu     sync.Mutex
-	calls  []captured
-	svar   map[string]any // prefix -> body
-	status map[string]int // prefix -> status
+	srv     *httptest.Server
+	URL     string
+	mu      sync.Mutex
+	calls   []captured
+	replies map[string]any // prefix -> body
+	status  map[string]int // prefix -> status
 }
 
 func startFakeServer(t *testing.T) *fakeServer {
 	t.Helper()
 	fs := &fakeServer{
-		svar:   map[string]any{},
-		status: map[string]int{},
+		replies: map[string]any{},
+		status:  map[string]int{},
 	}
 	fs.srv = httptest.NewServer(http.HandlerFunc(fs.handle))
 	fs.URL = fs.srv.URL
@@ -73,9 +74,9 @@ func (fs *fakeServer) handle(w http.ResponseWriter, r *http.Request) {
 	})
 	// Copy the override maps under the lock so the response decision does not
 	// race with a test that is still configuring the server.
-	svar := make(map[string]any, len(fs.svar))
-	for k, v := range fs.svar {
-		svar[k] = v
+	replies := make(map[string]any, len(fs.replies))
+	for k, v := range fs.replies {
+		replies[k] = v
 	}
 	status := make(map[string]int, len(fs.status))
 	for k, v := range fs.status {
@@ -84,21 +85,21 @@ func (fs *fakeServer) handle(w http.ResponseWriter, r *http.Request) {
 	fs.mu.Unlock()
 
 	path := r.URL.Path
-	respBody, code := replyFor(svar, status, path, r.Method, body)
+	respBody, code := replyFor(replies, status, path, r.Method, body)
 	data, _ := json.Marshal(respBody)
 	w.Header().Set("content-type", "application/json")
 	w.WriteHeader(code)
 	_, _ = w.Write(data)
 }
 
-func replyFor(svar map[string]any, status map[string]int, path, method string, body any) (any, int) {
-	for prefix, krop := range svar {
+func replyFor(replies map[string]any, status map[string]int, path, method string, body any) (any, int) {
+	for prefix, reply := range replies {
 		if strings.HasPrefix(path, prefix) {
 			code := 200
 			if c, ok := status[prefix]; ok {
 				code = c
 			}
-			return krop, code
+			return reply, code
 		}
 	}
 	if strings.HasPrefix(path, "/v1/calls/complete") {

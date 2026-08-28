@@ -1,5 +1,5 @@
-// Test-runneren. Koerer hver registreret BW_TEST, taeller pass/fail og exiter
-// non-zero hvis noget fejlede. Ingen gtest - bare den lille harness.
+// The test runner. Runs each registered BW_TEST, counts pass/fail and exits
+// non-zero if anything failed. No gtest - just the small harness.
 #include <exception>
 #include <iostream>
 #include <string>
@@ -10,7 +10,7 @@ int main() {
     int passed = 0;
     int failed = 0;
 
-    std::cout << "batchwatch C++ klient - testkoersel\n";
+    std::cout << "batchwatch C++ client - test run\n";
     std::cout << "-----------------------------------\n";
 
     for (const auto& tc : bwtest::registry()) {
@@ -24,11 +24,11 @@ int main() {
             ++failed;
         } catch (const std::exception& e) {
             std::cout << "  FAIL  " << tc.name
-                      << "\n         uventet undtagelse: " << e.what() << "\n";
+                      << "\n         unexpected exception: " << e.what() << "\n";
             ++failed;
         } catch (...) {
             std::cout << "  FAIL  " << tc.name
-                      << "\n         uventet ukendt undtagelse\n";
+                      << "\n         unexpected unknown exception\n";
             ++failed;
         }
     }

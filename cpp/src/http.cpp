@@ -1,5 +1,5 @@
-// Implementering af HTTP over en POSIX BSD-socket. Se http.hpp for
-// designvalgene (nul eksterne libs, kun http://, bundne timeouts).
+// Implementation of HTTP over a POSIX BSD socket. See http.hpp for the design
+// choices (zero external libs, http:// only, bounded timeouts).
 #include "batchwatch/http.hpp"
 
 #include <cerrno>
@@ -19,24 +19,24 @@ namespace http {
 
 namespace {
 
-// Delene af en URL vi har brug for.
+// The parts of a URL we need.
 struct Url {
     std::string scheme;
     std::string host;
-    std::string port;  // som streng til getaddrinfo
+    std::string port;  // as a string for getaddrinfo
     std::string path_and_query;
 };
 
 bool parse_url(const std::string& url, Url& out, std::string& err) {
     std::string::size_type scheme_end = url.find("://");
     if (scheme_end == std::string::npos) {
-        err = "ugyldig URL (mangler skema): " + url;
+        err = "invalid URL (missing scheme): " + url;
         return false;
     }
     out.scheme = url.substr(0, scheme_end);
     std::string rest = url.substr(scheme_end + 3);
 
-    // Del host[:port] fra sti.
+    // Split host[:port] from the path.
     std::string authority;
     std::string path;
     std::string::size_type slash = rest.find('/');
@@ -48,20 +48,20 @@ bool parse_url(const std::string& url, Url& out, std::string& err) {
         path = rest.substr(slash);
     }
 
-    // rsplit paa ':' for at faa host og evt. port (IPv6 uden [] ignoreres -
-    // klienten taler kun til navne og IPv4-loopback).
+    // rsplit on ':' to get host and an optional port (IPv6 without [] is
+    // ignored - the client only talks to names and IPv4 loopback).
     std::string::size_type colon = authority.rfind(':');
     if (colon != std::string::npos) {
         out.host = authority.substr(0, colon);
         std::string p = authority.substr(colon + 1);
-        // Valider at porten er tal.
+        // Validate that the port is numeric.
         if (p.empty()) {
-            err = "ugyldig port i URL: " + url;
+            err = "invalid port in URL: " + url;
             return false;
         }
         for (char c : p) {
             if (c < '0' || c > '9') {
-                err = "ugyldig port i URL: " + url;
+                err = "invalid port in URL: " + url;
                 return false;
             }
         }
@@ -75,7 +75,7 @@ bool parse_url(const std::string& url, Url& out, std::string& err) {
     return true;
 }
 
-// Saet en socket til (non-)blocking. Returnerer om det lykkedes.
+// Set a socket to (non-)blocking. Returns whether it succeeded.
 bool set_nonblocking(int fd, bool nonblocking) {
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags < 0) return false;
@@ -87,7 +87,7 @@ bool set_nonblocking(int fd, bool nonblocking) {
     return fcntl(fd, F_SETFL, flags) == 0;
 }
 
-// Non-blocking connect med en bundet timeout via select().
+// Non-blocking connect with a bounded timeout via select().
 bool connect_with_timeout(int fd, const struct sockaddr* addr, socklen_t addrlen,
                           double timeout_s) {
     if (!set_nonblocking(fd, true)) {
@@ -95,7 +95,7 @@ bool connect_with_timeout(int fd, const struct sockaddr* addr, socklen_t addrlen
     }
     int rc = ::connect(fd, addr, addrlen);
     if (rc == 0) {
-        // Forbandt med det samme (typisk loopback).
+        // Connected immediately (typically loopback).
         set_nonblocking(fd, false);
         return true;
     }
@@ -103,7 +103,7 @@ bool connect_with_timeout(int fd, const struct sockaddr* addr, socklen_t addrlen
         return false;
     }
 
-    // Vent paa at socket'en bliver skrivbar (= forbundet) inden for timeouten.
+    // Wait for the socket to become writable (= connected) within the timeout.
     fd_set wfds;
     FD_ZERO(&wfds);
     FD_SET(fd, &wfds);
@@ -113,12 +113,12 @@ bool connect_with_timeout(int fd, const struct sockaddr* addr, socklen_t addrlen
 
     rc = ::select(fd + 1, nullptr, &wfds, nullptr, &tv);
     if (rc <= 0) {
-        // 0 = timeout, <0 = fejl.
+        // 0 = timeout, <0 = error.
         return false;
     }
 
-    // Tjek at der ikke ligger en fejl paa socket'en (fx connection refused der
-    // kom asynkront).
+    // Check that no error is pending on the socket (e.g. a connection refused
+    // that arrived asynchronously).
     int soerr = 0;
     socklen_t len = sizeof(soerr);
     if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &len) < 0 || soerr != 0) {
@@ -128,7 +128,7 @@ bool connect_with_timeout(int fd, const struct sockaddr* addr, socklen_t addrlen
     return true;
 }
 
-// Saet read/write-timeouts saa en haengende server ikke holder os fast.
+// Set read/write timeouts so a hanging server cannot hold us fast.
 void set_socket_timeouts(int fd, double timeout_s) {
     struct timeval tv;
     tv.tv_sec = static_cast<long>(timeout_s);
@@ -137,13 +137,13 @@ void set_socket_timeouts(int fd, double timeout_s) {
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 }
 
-// Skriv hele bufferen; returnerer om det lykkedes inden for timeouten.
+// Write the whole buffer; returns whether it succeeded within the timeout.
 bool write_all(int fd, const char* data, std::size_t len) {
     std::size_t sent = 0;
     while (sent < len) {
         ssize_t n = ::send(fd, data + sent, len - sent, MSG_NOSIGNAL);
         if (n <= 0) {
-            return false;  // fejl eller timeout (SO_SNDTIMEO -> EAGAIN)
+            return false;  // error or timeout (SO_SNDTIMEO -> EAGAIN)
         }
         sent += static_cast<std::size_t>(n);
     }
@@ -158,7 +158,7 @@ bool find_header_end(const std::string& raw, std::size_t& body_start,
         body_start = idx + 4;
         return true;
     }
-    // Nogle simple servere kan bruge bare "\n\n".
+    // Some simple servers may use just "\n\n".
     idx = raw.find("\n\n");
     if (idx != std::string::npos) {
         header_len = idx;
@@ -172,22 +172,22 @@ Result parse_response(const std::string& raw) {
     std::size_t body_start = 0;
     std::size_t header_len = 0;
     if (!find_header_end(raw, body_start, header_len)) {
-        return Result::failure("ufuldstaendigt HTTP-svar");
+        return Result::failure("incomplete HTTP response");
     }
     std::string head = raw.substr(0, header_len);
 
-    // Foerste linje: "HTTP/1.1 200 OK" -> 200.
+    // First line: "HTTP/1.1 200 OK" -> 200.
     std::string::size_type line_end = head.find('\n');
     std::string status_line =
         (line_end == std::string::npos) ? head : head.substr(0, line_end);
-    // Trim et efterstillet '\r'.
+    // Trim a trailing '\r'.
     if (!status_line.empty() && status_line.back() == '\r') {
         status_line.pop_back();
     }
-    // Split paa whitespace, tag det andet felt.
+    // Split on whitespace, take the second field.
     std::string::size_type sp1 = status_line.find(' ');
     if (sp1 == std::string::npos) {
-        return Result::failure("kunne ikke laese status fra: " + status_line);
+        return Result::failure("could not read status from: " + status_line);
     }
     std::string::size_type sp2 = status_line.find(' ', sp1 + 1);
     std::string code_str = (sp2 == std::string::npos)
@@ -197,7 +197,7 @@ Result parse_response(const std::string& raw) {
     try {
         status = std::stoi(code_str);
     } catch (...) {
-        return Result::failure("kunne ikke laese status fra: " + status_line);
+        return Result::failure("could not read status from: " + status_line);
     }
 
     Response r;
@@ -210,22 +210,23 @@ Result parse_response(const std::string& raw) {
 
 Result request(const std::string& method, const std::string& url,
                const std::string& body, bool has_body, const std::string& token,
-               const std::string& user_agent, double timeout_s) {
+               const std::string& user_agent, const std::string& idem,
+               double timeout_s) {
     Url u;
     std::string err;
     if (!parse_url(url, u, err)) {
         return Result::failure(err);
     }
     if (u.scheme != "http") {
-        // TLS kan ikke laves std-only. Vi fejler tydeligt; den kaldende
-        // fail-open-metode sluger fejlen (ingen maaling gaar tabt - den
-        // spooles). Se README "TLS".
+        // TLS cannot be done std-only. We fail clearly; the calling fail-open
+        // method swallows the error (no measurement is lost - it is spooled).
+        // See the README "TLS".
         return Result::failure(
-            "kun http:// er understoettet uden en TLS-lib (fik " + u.scheme +
+            "only http:// is supported without a TLS lib (got " + u.scheme +
             ")");
     }
 
-    // Resolv adressen. AF_UNSPEC saa baade IPv4 og IPv6 loopback virker.
+    // Resolve the address. AF_UNSPEC so both IPv4 and IPv6 loopback work.
     struct addrinfo hints;
     std::memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_UNSPEC;
@@ -233,13 +234,13 @@ Result request(const std::string& method, const std::string& url,
     struct addrinfo* res = nullptr;
     int gai = getaddrinfo(u.host.c_str(), u.port.c_str(), &hints, &res);
     if (gai != 0 || res == nullptr) {
-        return Result::failure("opslag af " + u.host +
-                               " fejlede: " + gai_strerror(gai));
+        return Result::failure("lookup of " + u.host +
+                               " failed: " + gai_strerror(gai));
     }
 
-    // Bundet connect: proev hver resolveret adresse med connect_timeout.
+    // Bounded connect: try each resolved address with connect_timeout.
     int fd = -1;
-    std::string last_err = "ingen adresse";
+    std::string last_err = "no address";
     for (struct addrinfo* ai = res; ai != nullptr; ai = ai->ai_next) {
         int s = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (s < 0) {
@@ -256,14 +257,15 @@ Result request(const std::string& method, const std::string& url,
     freeaddrinfo(res);
 
     if (fd < 0) {
-        return Result::failure("kunne ikke forbinde til " + u.host + ":" +
+        return Result::failure("could not connect to " + u.host + ":" +
                                u.port + ": " + last_err);
     }
 
     set_socket_timeouts(fd, timeout_s);
 
-    // Byg request. HTTP/1.0 med "connection: close", saa serveren lukker naar
-    // svaret er sendt og vi kan laese til EOF uden at haandtere keep-alive.
+    // Build the request. HTTP/1.0 with "connection: close", so the server closes
+    // when the response is sent and we can read to EOF without handling
+    // keep-alive.
     std::string req;
     req += method + " " + u.path_and_query + " HTTP/1.0\r\n";
     req += "host: " + u.host + ":" + u.port + "\r\n";
@@ -273,6 +275,9 @@ Result request(const std::string& method, const std::string& url,
     if (!token.empty()) {
         req += "authorization: Bearer " + token + "\r\n";
     }
+    if (!idem.empty()) {
+        req += "idempotency-key: " + idem + "\r\n";
+    }
     if (has_body) {
         req += "content-type: application/json\r\n";
         req += "content-length: " + std::to_string(body.size()) + "\r\n";
@@ -281,18 +286,18 @@ Result request(const std::string& method, const std::string& url,
 
     if (!write_all(fd, req.data(), req.size())) {
         ::close(fd);
-        return Result::failure("skriv fejlede");
+        return Result::failure("write failed");
     }
     if (has_body && !body.empty()) {
         if (!write_all(fd, body.data(), body.size())) {
             ::close(fd);
-            return Result::failure("skriv krop fejlede");
+            return Result::failure("write body failed");
         }
     }
 
-    // Laes hele svaret. "connection: close" -> serveren lukker ved slut, saa vi
-    // laeser til EOF. Read-timeouten (SO_RCVTIMEO) braekker os ud hvis serveren
-    // aldrig svarer.
+    // Read the whole response. "connection: close" -> the server closes at the
+    // end, so we read to EOF. The read timeout (SO_RCVTIMEO) breaks us out if
+    // the server never answers.
     std::string raw;
     char buf[4096];
     for (;;) {
@@ -300,16 +305,16 @@ Result request(const std::string& method, const std::string& url,
         if (n > 0) {
             raw.append(buf, static_cast<std::size_t>(n));
         } else if (n == 0) {
-            break;  // EOF - serveren lukkede
+            break;  // EOF - the server closed
         } else {
-            // Fejl eller timeout. Hvis vi allerede har headerne, kan vi maaske
-            // stadig parse; ellers er det en aegte fejl.
+            // Error or timeout. If we already have the headers, we may still be
+            // able to parse; otherwise it is a genuine error.
             std::size_t bs = 0, hl = 0;
             if (!raw.empty() && find_header_end(raw, bs, hl)) {
                 break;
             }
             ::close(fd);
-            return Result::failure(std::string("laes fejlede: ") +
+            return Result::failure(std::string("read failed: ") +
                                    std::strerror(errno));
         }
     }

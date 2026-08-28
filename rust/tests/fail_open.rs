@@ -1,8 +1,9 @@
-//! Det vigtigste krav: en batchwatch-outage maa aldrig stoppe brugerens job.
+//! The most important requirement: a batchwatch outage must never stop the
+//! user's job.
 //!
-//! Testene koerer mod en port ingen lytter paa, og mod en socket der lytter
-//! men aldrig svarer. Ingen af delene maa vaere maerkbar for kalderen - hverken
-//! som en fejl eller som en ventetid der betyder noget.
+//! The tests run against a port nobody listens on, and against a socket that
+//! listens but never answers. Neither may be noticeable to the caller - neither
+//! as an error nor as a wait that matters.
 
 mod helper;
 
@@ -26,11 +27,11 @@ fn down_client(base: &str) -> Arc<Batchwatch> {
 fn track_does_not_fail_when_server_is_gone() {
     let bw = down_client(&closed_port());
     let t = bw.track("gpt-5.6-sol", TrackOpts::default().input_tokens(10));
-    // Kalderens egen "rigtige" beregning skal koere uforstyrret.
+    // The caller's own "real" computation must run undisturbed.
     let result = 2 + 2;
     t.done(DoneOpts::default().output_tokens(5));
     bw.flush();
-    assert_eq!(result, 4, "kalderens eget arbejde blev forstyrret");
+    assert_eq!(result, 4, "the caller's own work was disturbed");
 }
 
 #[test]
@@ -43,11 +44,11 @@ fn track_does_not_block_when_server_hangs() {
     t.done(DoneOpts::default().output_tokens(5));
     let elapsed = t0.elapsed();
 
-    // track()+done() er synkrone og maa koste ~intet: al netvaerks-I/O ligger
-    // paa baggrundstraade.
+    // track()+done() are synchronous and must cost ~nothing: all network I/O is
+    // on background threads.
     assert!(
         elapsed < Duration::from_millis(300),
-        "track()+done() tog {:?} paa en haengende server - den blokerede kalderen",
+        "track()+done() took {:?} on a hanging server - it blocked the caller",
         elapsed
     );
     bw.flush();
@@ -64,34 +65,34 @@ fn callers_own_error_escapes_measure() {
         TrackOpts::default().input_tokens(10),
         move |_t| {
             ran_c.store(true, Ordering::SeqCst);
-            Err("kalderens egen fejl")
+            Err("the caller's own error")
         },
     );
 
     assert_eq!(
         result,
-        Err("kalderens egen fejl"),
-        "measure slugte kalderens fejl"
+        Err("the caller's own error"),
+        "measure swallowed the caller's error"
     );
-    assert!(ran.load(Ordering::SeqCst), "blokken koerte ikke");
+    assert!(ran.load(Ordering::SeqCst), "the block did not run");
     bw.flush();
 }
 
 #[test]
 fn should_batch_returns_caller_fallback() {
     let bw = down_client(&closed_port());
-    // Default fallback er false naar vi ikke kan svare.
+    // The default fallback is false when we cannot answer.
     assert!(
         !bw.should_batch("gpt-5.6-sol", Advice::default().max_wait("15m")),
-        "default fallback skal vaere false naar vi ikke kan svare"
+        "the default fallback must be false when we cannot answer"
     );
-    // Kalderens egen fallback=true skal komme tilbage.
+    // The caller's own fallback=true must come back.
     assert!(
         bw.should_batch(
             "gpt-5.6-sol",
             Advice::default().max_wait("15m").fallback(true)
         ),
-        "kalderens fallback=true blev ikke returneret"
+        "the caller's fallback=true was not returned"
     );
     bw.flush();
 }
@@ -105,12 +106,12 @@ fn should_batch_holds_timeout_when_server_hangs() {
     let got = bw.should_batch("gpt-5.6-sol", Advice::default());
     let elapsed = t0.elapsed();
 
-    assert!(!got, "en haengende server skal give fallback (false)");
-    // Det er det ene synkrone kald, saa det VENTER - men kun op til timeouten,
-    // aldrig hele hanget.
+    assert!(!got, "a hanging server must give the fallback (false)");
+    // This is the one synchronous call, so it DOES wait - but only up to the
+    // timeout, never the whole hang.
     assert!(
         elapsed < Duration::from_secs(3),
-        "should_batch ventede {:?} paa en doed server",
+        "should_batch waited {:?} on a dead server",
         elapsed
     );
     bw.flush();
@@ -121,11 +122,11 @@ fn advice_and_wait_now_return_none() {
     let bw = down_client(&closed_port());
     assert!(
         bw.advice("gpt-5.6-sol", &Advice::default()).is_none(),
-        "advice skal vaere None paa en doed server"
+        "advice must be None on a dead server"
     );
     assert!(
         bw.wait_now("gpt-5.6-sol", "", "").is_none(),
-        "wait_now skal vaere None paa en doed server"
+        "wait_now must be None on a dead server"
     );
     bw.flush();
 }
@@ -144,11 +145,11 @@ fn http_500_from_a_live_server_is_also_swallowed() {
     );
     assert!(
         !bw.should_batch("gpt-5.6-sol", Advice::default()),
-        "en 500 skal give fallback, ikke true"
+        "a 500 must give the fallback, not true"
     );
     let t = bw.track("gpt-5.6-sol", TrackOpts::default().input_tokens(10));
     t.done(DoneOpts::default().output_tokens(5));
-    bw.flush(); // maa ikke paniere eller haenge
+    bw.flush(); // must not panic or hang
 }
 
 #[test]
@@ -163,18 +164,18 @@ fn disabled_sends_nothing() {
     let t = bw.track("gpt-5.6-sol", TrackOpts::default().input_tokens(10));
     t.done(DoneOpts::default().output_tokens(5));
     bw.flush();
-    // Giv en evt. (ikke-eksisterende) baggrundstraad et kort vindue.
+    // Give any (non-existent) background thread a short window.
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(
         s.all_calls().len(),
         0,
-        "en deaktiveret klient sendte requests, forventede 0"
+        "a disabled client sent requests, expected 0"
     );
 }
 
-/// Vagten der giver alle testene ovenfor deres taender: en klient der aldrig
-/// sendte noget ville ogsaa bestaa dem alle. Dette beviser at fake-serveren
-/// FAKTISK ser kaldene under en normal koersel.
+/// The guard that gives all the tests above their teeth: a client that never
+/// sent anything would also pass them all. This proves that the fake server
+/// ACTUALLY sees the calls under a normal run.
 #[test]
 fn positive_control_server_is_otherwise_called() {
     let s = FakeServer::start();
@@ -190,10 +191,10 @@ fn positive_control_server_is_otherwise_called() {
 
     assert!(
         !s.calls_to("/v1/calls", "POST").is_empty(),
-        "ingen POST /v1/calls naaede serveren"
+        "no POST /v1/calls reached the server"
     );
     assert!(
         !s.calls_to("/v1/calls/c_", "PATCH").is_empty(),
-        "ingen PATCH /v1/calls/c_... naaede serveren"
+        "no PATCH /v1/calls/c_... reached the server"
     );
 }

@@ -17,33 +17,32 @@ import java.util.function.Consumer;
 /**
  * batchwatch client.
  *
- * <p>To regler former denne klasse.
+ * <p>Two rules shape this class.
  *
- * <p><b>Den fejler aldrig opad.</b> Er batchwatch nede, langsom eller i
- * stykker, maa kalderens batch-job ikke maerke det. Hvert netvaerkskald sker
- * paa en daemon-traad med en kort timeout paa baade opkobling og laesning, og
- * hver fejl bliver slugt og sendt til den valgfri debug-logger. Den eneste
- * undtagelse der nogensinde forlader dette modul er kalderens egen.
+ * <p><b>It never fails upward.</b> If batchwatch is down, slow or broken, the
+ * caller's batch job must not feel it. Every network call runs on a daemon
+ * thread with a short timeout on both connect and read, and every error is
+ * swallowed and routed to the optional debug logger. The only exception that
+ * ever leaves this module is the caller's own.
  *
- * <p><b>Den sender aldrig indhold.</b> Prompts, svar, systemprompter,
- * tool-kald, filnavne - intet af det. Kroppen bygges fra en fast
- * tilladelsesliste af felter: provider, model, mode, endpoint, request-antal,
- * tokental og tidsstempler. Der er intet felt at putte tekst i, per
- * konstruktion.
+ * <p><b>It never sends content.</b> Prompts, completions, system prompts, tool
+ * calls, file names - none of it. The body is built from a fixed allowlist of
+ * fields: provider, model, mode, endpoint, request count, token counts and
+ * timestamps. There is no field to put text in, by construction.
  *
  * <pre>{@code
  * import dev.batchwatch.Client;
  *
- * Client bw = new Client("tk_...");            // token er valgfri
+ * Client bw = new Client("tk_...");            // token is optional
  *
- * // 1) foer du sender: hoerer det her til i koeen?
+ * // 1) before you submit: does this belong in the queue?
  * if (bw.shouldBatch("gpt-5.6-sol", "15m")) {
  *     // job = client.batches.create(...);
  * } else {
  *     // answer = client.chat.completions.create(...);
  * }
  *
- * // 2) maal det
+ * // 2) measure it
  * Tracking t = bw.track("gpt-5.6-sol", 9720);
  * // ...
  * t.done(4519);
@@ -52,21 +51,21 @@ import java.util.function.Consumer;
 public final class Client {
 
     /**
-     * De tolv feltnavne der maa forlade maskinen (samme liste som alle de
-     * andre klienter). Offentlig, saa en test - eller en nysgerrig bruger - kan
-     * pege paa den praecise spaerre.
+     * The twelve field names that may leave the machine (the same list as all
+     * the other clients). Public, so a test - or a curious user - can point at
+     * the exact barrier.
      */
-    public static final Set<String> TILLADTE_FELTER = Fields.TILLADTE_FELTER;
+    public static final Set<String> ALLOWED_FIELDS = Fields.ALLOWED_FIELDS;
 
     public static final String VERSION = Fields.VERSION;
 
     /**
-     * Fjern alt der ikke staar paa tilladelseslisten. Sidste stop foer
-     * netvaerket - det sted man peger paa naar nogen spoerger "hvordan ved I at
-     * en prompt ikke kan slippe ud".
+     * Remove everything not on the allowlist. The last stop before the network
+     * - the place you point to when someone asks "how do you know a prompt
+     * cannot get out".
      */
-    public static Map<String, Object> rens(Map<String, Object> krop) {
-        return Fields.rens(krop);
+    public static Map<String, Object> sanitize(Map<String, Object> body) {
+        return Fields.sanitize(body);
     }
 
     private final String token;
@@ -76,63 +75,63 @@ public final class Client {
     private final Consumer<String> logger;
     private final Spool spool;
 
-    // Baggrundstraadene ryddes op efterhaanden. CopyOnWriteArrayList taaler at
-    // en traad fjerner sig selv mens flush() itererer.
-    private final CopyOnWriteArrayList<Thread> traade = new CopyOnWriteArrayList<>();
+    // The background threads are cleaned up as we go. CopyOnWriteArrayList
+    // tolerates a thread removing itself while flush() iterates.
+    private final CopyOnWriteArrayList<Thread> threads = new CopyOnWriteArrayList<>();
 
-    private volatile double spoolSidst = 0.0;
-    private final Object spoolLaas = new Object();
+    private volatile double spoolLast = 0.0;
+    private final Object spoolLock = new Object();
 
-    // Sidste raad pr. model (#101). Naar shouldBatch svarer, gemmer vi her hvad
-    // vi anbefalede + de citerede percentiler, saa den NAESTE afslutning for
-    // samme model kan haefte dem paa. Korrelationen er en dokumenteret
-    // tilnaermelse: seneste-raad-pr-model, ikke pr-job.
-    private final java.util.concurrent.ConcurrentHashMap<String, Raad> raadCache =
+    // Latest advice per model (#101). When shouldBatch answers, we store here
+    // what we recommended + the quoted percentiles, so the NEXT completion for
+    // the same model can attach them. The correlation is a documented
+    // approximation: latest-advice-per-model, not per-job.
+    private final java.util.concurrent.ConcurrentHashMap<String, Advice> adviceCache =
             new java.util.concurrent.ConcurrentHashMap<>();
 
-    // java.net.http.HttpClient er traadssikker og deles paa tvaers af kald.
-    // connectTimeout daekker opkoblingen; HttpRequest.timeout daekker hele
-    // udvekslingen (inkl. laesning). Sammen holder de en black-hole-server der
-    // aldrig svarer, fra at holde os fanget laengere end fristen.
+    // java.net.http.HttpClient is thread-safe and shared across calls.
+    // connectTimeout covers the connection; HttpRequest.timeout covers the
+    // whole exchange (including reading). Together they keep a black-hole server
+    // that never answers from holding us captive longer than the deadline.
     private final HttpClient http;
 
-    // ---------------------------------------------------------- konstruktoerer
+    // ---------------------------------------------------------- constructors
 
-    /** Anonym klient med alle defaults ($BATCHWATCH_TOKEN hvis sat). */
+    /** Anonymous client with all defaults ($BATCHWATCH_TOKEN if set). */
     public Client() {
         this(new Options());
     }
 
-    /** Klient med en token; alt andet default. */
+    /** Client with a token; everything else default. */
     public Client(String token) {
         this(new Options().token(token));
     }
 
     /**
-     * Fuld opsaetning via {@link Options}. Java har ingen navngivne argumenter,
-     * saa en lille options-builder giver den samme laesbarhed som Python's
-     * keyword-argumenter uden et halvt dusin konstruktoer-overloads.
+     * Full setup via {@link Options}. Java has no named arguments, so a small
+     * options builder gives the same readability as Python's keyword arguments
+     * without half a dozen constructor overloads.
      */
     public Client(Options o) {
         String t = (o.token != null) ? o.token : System.getenv("BATCHWATCH_TOKEN");
         this.token = (t == null || t.isEmpty()) ? null : t;
-        String b = (o.baseUrl != null) ? o.baseUrl : Fields.standardUrl();
+        String b = (o.baseUrl != null) ? o.baseUrl : Fields.defaultUrl();
         this.base = b.replaceAll("/+$", "");
-        this.timeout = (o.timeout != null) ? o.timeout : Fields.standardTimeout();
+        this.timeout = (o.timeout != null) ? o.timeout : Fields.defaultTimeout();
         this.enabled = o.enabled;
         this.logger = o.logger;
 
-        // Sti: udeladt => default; eksplicit null => spooling fra; ellers den
-        // oplyste sti.
-        String sti = o.spoolSat ? o.spool : Fields.standardSpool();
-        // Uden noegle kan /v1/calls/complete ikke tage imod, saa en spoolfil
-        // ville aldrig kunne sendes. Saa lader vi vaere med at skrive den.
-        this.spool = (sti != null && this.token != null)
-                ? new Spool(sti, Fields.MAX_BYTES, this.logger)
+        // Path: omitted => default; explicit null => spooling off; otherwise the
+        // supplied path.
+        String spoolPath = o.spoolSet ? o.spool : Fields.defaultSpool();
+        // Without a key /v1/calls/complete cannot accept, so a spool file could
+        // never be sent. So we do not write it.
+        this.spool = (spoolPath != null && this.token != null)
+                ? new Spool(spoolPath, Fields.MAX_BYTES, this.logger)
                 : null;
-        if (sti != null && this.token == null) {
-            debug("batchwatch: ingen token - spool slaaet fra "
-                    + "(/v1/calls/complete kraever en noegle)");
+        if (spoolPath != null && this.token == null) {
+            debug("batchwatch: no token - spool turned off "
+                    + "(/v1/calls/complete requires a key)");
         }
 
         this.http = HttpClient.newBuilder()
@@ -142,8 +141,9 @@ public final class Client {
     }
 
     /**
-     * Navngivne argumenter til konstruktoeren. Fluent - kaed dem sammen.
-     * {@code spool(...)} skelner "udeladt" (default-sti) fra "null" (fra).
+     * Named arguments for the constructor. Fluent - chain them together.
+     * {@code spool(...)} distinguishes "omitted" (default path) from "null"
+     * (off).
      */
     public static final class Options {
         private String token;
@@ -152,7 +152,7 @@ public final class Client {
         private boolean enabled = true;
         private Consumer<String> logger;
         private String spool;
-        private boolean spoolSat = false;
+        private boolean spoolSet = false;
 
         public Options token(String v) {
             this.token = v;
@@ -179,15 +179,15 @@ public final class Client {
             return this;
         }
 
-        /** Sti til spoolfilen, eller {@code null} for at slaa spooling fra. */
+        /** Path to the spool file, or {@code null} to turn spooling off. */
         public Options spool(String v) {
             this.spool = v;
-            this.spoolSat = true;
+            this.spoolSet = true;
             return this;
         }
     }
 
-    // -------------------------------------------------------------- accessorer
+    // -------------------------------------------------------------- accessors
 
     public String token() {
         return token;
@@ -202,75 +202,91 @@ public final class Client {
     }
 
     /**
-     * Spool-objektet, eller {@code null} naar spooling er inaktivt (ingen
-     * token, eller stien slaaet fra). Mirror af Ruby's {@code attr_reader
-     * :spool} og PHP's {@code spool()}.
+     * The Spool object, or {@code null} when spooling is inactive (no token, or
+     * the path turned off). Mirror of Ruby's {@code attr_reader :spool} and
+     * PHP's {@code spool()}.
      */
     public Spool spool() {
         return spool;
     }
 
-    /** Om spooling er aktivt (token til stede og en sti valgt). */
-    public boolean spoolAktiv() {
+    /** Whether spooling is active (token present and a path chosen). */
+    public boolean spoolActive() {
         return spool != null;
     }
 
-    // ---------------------------------------------------------------- kerne
+    // ---------------------------------------------------------------- core
 
     /**
-     * Eet HTTP-kald. Kaster ved fejl - kun offentlige metoder sluger.
+     * One HTTP call. Throws on error - only public methods swallow.
      *
-     * @return svarets JSON som en Map, eller null ved tom krop.
+     * @return the response JSON as a Map, or null on an empty body.
      */
-    Map<String, Object> kald(String sti, String metode, Object krop, Double timeout) {
-        double frist = (timeout != null) ? timeout : this.timeout;
-        HttpRequest.BodyPublisher body;
+    Map<String, Object> call(String path, String method, Object body, Double timeout) {
+        return call(path, method, body, timeout, null);
+    }
+
+    /**
+     * As {@link #call(String, String, Object, Double)}, but with an optional
+     * {@code Idempotency-Key}. On the write routes ({@code /v1/calls} and
+     * {@code /v1/calls/complete}) it lets the server dedup a re-send: the same
+     * body + same key writes the measurement once, no matter how many times a
+     * die-and-reflush sends it (#30). The key is derived from the measurement
+     * (see {@link Fields#idemStart}/{@link Fields#idemComplete}), so the replay
+     * carries the same key as the first attempt. Null = no header.
+     */
+    Map<String, Object> call(String path, String method, Object body, Double timeout, String idem) {
+        double deadline = (timeout != null) ? timeout : this.timeout;
+        HttpRequest.BodyPublisher publisher;
         String data = null;
-        if (krop != null) {
-            data = Json.write(krop);
-            body = HttpRequest.BodyPublishers.ofString(data, StandardCharsets.UTF_8);
+        if (body != null) {
+            data = Json.write(body);
+            publisher = HttpRequest.BodyPublishers.ofString(data, StandardCharsets.UTF_8);
         } else {
-            body = HttpRequest.BodyPublishers.noBody();
+            publisher = HttpRequest.BodyPublishers.noBody();
         }
 
         HttpRequest.Builder rb = HttpRequest.newBuilder()
-                .uri(URI.create(base + sti))
-                // HttpRequest.timeout daekker hele udvekslingen; sammen med
-                // HttpClient.connectTimeout kan en server der accepterer men
-                // aldrig svarer ikke holde os fanget laengere end fristen.
-                .timeout(Duration.ofMillis((long) (frist * 1000)))
+                .uri(URI.create(base + path))
+                // HttpRequest.timeout covers the whole exchange; together with
+                // HttpClient.connectTimeout, a server that accepts but never
+                // answers cannot hold us captive longer than the deadline.
+                .timeout(Duration.ofMillis((long) (deadline * 1000)))
                 .header("user-agent", "batchwatch-java/" + Fields.VERSION)
-                .method(metode, body);
+                .method(method, publisher);
         if (data != null) {
             rb.header("content-type", "application/json");
         }
         if (token != null) {
             rb.header("authorization", "Bearer " + token);
         }
+        if (idem != null && !idem.isEmpty()) {
+            rb.header("idempotency-key", idem);
+        }
 
         try {
             HttpResponse<String> res = http.send(rb.build(),
                     HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-            int kode = res.statusCode();
-            String raa = (res.body() != null) ? res.body() : "";
-            if (kode < 200 || kode >= 300) {
-                throw new HttpError(kode, raa);
+            int code = res.statusCode();
+            String raw = (res.body() != null) ? res.body() : "";
+            if (code < 200 || code >= 300) {
+                throw new HttpError(code, raw);
             }
-            return raa.strip().isEmpty() ? null : Json.readObject(raa);
+            return raw.strip().isEmpty() ? null : Json.readObject(raw);
         } catch (HttpError e) {
             throw e;
         } catch (Exception e) {
-            // Interrupt, timeout, connection refused, TLS-fejl osv. - alt bliver
-            // en RuntimeException som de offentlige metoder sluger.
-            throw new RuntimeException("batchwatch netvaerksfejl: " + e, e);
+            // Interrupt, timeout, connection refused, TLS error etc. - all
+            // become a RuntimeException that the public methods swallow.
+            throw new RuntimeException("batchwatch network error: " + e, e);
         }
     }
 
     /**
-     * Koer paa en daemon-traad. Fejl bliver slugt - dette maa aldrig tage
-     * kalderens eget kald ned med sig.
+     * Run on a daemon thread. Errors are swallowed - this must never take the
+     * caller's own call down with it.
      */
-    Thread iBaggrunden(Runnable fn) {
+    Thread inBackground(Runnable fn) {
         if (!enabled) {
             return null;
         }
@@ -280,27 +296,27 @@ public final class Client {
             } catch (HttpError e) {
                 debug("batchwatch " + e.status() + ": " + e.body());
             } catch (Exception e) {
-                debug("batchwatch utilgaengelig: " + e);
+                debug("batchwatch unavailable: " + e);
             }
         });
         t.setDaemon(true);
-        t.setName("batchwatch-afsendelse");
+        t.setName("batchwatch-submit");
         t.start();
-        // Ryd op i traade der er faerdige, saa listen ikke vokser uden ende i
-        // en langtidskoerende proces.
-        traade.removeIf(x -> !x.isAlive());
-        traade.add(t);
+        // Clean up threads that have finished, so the list does not grow without
+        // end in a long-running process.
+        threads.removeIf(x -> !x.isAlive());
+        threads.add(t);
         return t;
     }
 
     /**
-     * Vent paa udestaaende afsendelser. Kald det foer processen slutter.
-     * Returnerer true hvis alt naaede at blive faerdigt indenfor fristen.
+     * Wait for outstanding submissions. Call it before the process exits.
+     * Returns true if everything finished within the deadline.
      */
     public boolean flush(double timeout) {
-        long frist = System.nanoTime() + (long) (timeout * 1_000_000_000L);
-        for (Thread t : new ArrayList<>(traade)) {
-            long restNs = frist - System.nanoTime();
+        long deadline = System.nanoTime() + (long) (timeout * 1_000_000_000L);
+        for (Thread t : new ArrayList<>(threads)) {
+            long restNs = deadline - System.nanoTime();
             if (restNs < 0) {
                 restNs = 0;
             }
@@ -311,47 +327,47 @@ public final class Client {
                 break;
             }
         }
-        traade.removeIf(x -> !x.isAlive());
-        return traade.isEmpty();
+        threads.removeIf(x -> !x.isAlive());
+        return threads.isEmpty();
     }
 
-    /** Bekvem overload med den samme 5-sekunders frist som de andre klienter. */
+    /** Convenience overload with the same 5-second deadline as the other clients. */
     public boolean flush() {
         return flush(5.0);
     }
 
-    // ---------------------------------------------------------- beslutning
+    // ---------------------------------------------------------- decision
 
     /**
-     * Hvad koeen laver lige nu, eller null hvis vi ikke kan sige det.
+     * What the queue is doing right now, or null if we cannot say.
      */
     public Map<String, Object> waitNow(String model, String provider, String mode) {
         try {
             String q = "provider=" + enc(provider) + "&model=" + enc(model) + "&mode=" + enc(mode);
-            Map<String, Object> r = kald("/v1/wait?" + q, "GET", null, null);
+            Map<String, Object> r = call("/v1/wait?" + q, "GET", null, null);
             if (r == null || "insufficient_data".equals(r.get("verdict"))) {
                 return null;
             }
             return r;
         } catch (Exception e) {
-            debug("batchwatch wait fejlede: " + e);
+            debug("batchwatch wait failed: " + e);
             return null;
         }
     }
 
-    /** waitNow med default provider "openai" og mode "batch". */
+    /** waitNow with default provider "openai" and mode "batch". */
     public Map<String, Object> waitNow(String model) {
         return waitNow(model, "openai", "batch");
     }
 
     /**
-     * Hele dommen. Returnerer null hvis vi ikke kan svare.
+     * The full verdict. Returns null if we cannot answer.
      *
-     * <p>output_tokens er som regel UKENDT paa dette tidspunkt - modellen
-     * bestemmer dem. Defaulten er derfor null, ikke nul. At sende nul ville faa
-     * serveren til at regne besparelsen paa nul output, og output koster fem
-     * til seks gange saa meget som input: svaret ville vaere systematisk for
-     * lavt, uden at nogen kan se det. Kender du et loft, saa send maxTokens.
+     * <p>output_tokens is usually UNKNOWN at this point - the model decides
+     * them. The default is therefore null, not zero. Sending zero would make
+     * the server compute the saving on zero output, and output costs five to
+     * six times as much as input: the answer would be systematically too low,
+     * without anyone able to see it. If you know a cap, send maxTokens.
      */
     public Map<String, Object> advice(String model, String maxWait, String provider,
             Integer inputTokens, Integer outputTokens, Integer maxTokens, String risk) {
@@ -372,14 +388,14 @@ public final class Client {
             q.append("&max_wait=").append(enc(maxWait));
         }
         try {
-            return kald("/v1/should-i-batch?" + q, "GET", null, null);
+            return call("/v1/should-i-batch?" + q, "GET", null, null);
         } catch (Exception e) {
-            debug("batchwatch advice fejlede: " + e);
+            debug("batchwatch advice failed: " + e);
             return null;
         }
     }
 
-    /** advice med kun model og et valgfrit maxWait; resten default. */
+    /** advice with only model and an optional maxWait; the rest default. */
     public Map<String, Object> advice(String model, String maxWait) {
         return advice(model, maxWait, "openai", null, null, null, "p90");
     }
@@ -389,13 +405,13 @@ public final class Client {
     }
 
     /**
-     * true/false. Ved enhver tvivl faar du din default tilbage.
+     * true/false. On any doubt you get your default back.
      *
-     * <p>Vi gaetter aldrig paa kalderens vegne: kan vi ikke svare, faar
-     * kalderen sin egen forudbestemte vaerdi. Defaulten er false - "koer det
-     * synkront" - som er den sikre maade at tage fejl paa, for et synkront kald
-     * koster bare mere, mens en uventet otte-timers koe kan tage et produkt
-     * ned.
+     * <p>We never guess on the caller's behalf: if we cannot answer, the caller
+     * gets their own predetermined value. The default is false - "run it
+     * synchronously" - which is the safe way to be wrong, because a synchronous
+     * call just costs more, while an unexpected eight-hour queue can take a
+     * product down.
      */
     public boolean shouldBatch(String model, String maxWait, boolean deflt, String provider,
             Integer inputTokens, Integer outputTokens, Integer maxTokens, String risk) {
@@ -407,51 +423,51 @@ public final class Client {
             return deflt;
         }
         Object v = r.get("verdict");
-        boolean svar;
+        boolean answer;
         if ("run_batch".equals(v)) {
-            svar = true;
+            answer = true;
         } else if ("run_sync".equals(v) || "batch_at".equals(v)) {
-            svar = false;
+            answer = false;
         } else {
-            svar = deflt;
+            answer = deflt;
         }
-        huskRaad(model, svar, maxWait, r);
-        return svar;
+        rememberAdvice(model, answer, maxWait, r);
+        return answer;
     }
 
     /**
-     * Gem det raad vi lige gav for DENNE model (#101). Kun tal og vores egen
-     * beslutning ender her - intet brugerdata. De citerede percentiler tages
-     * fra serverens svar; mangler et af dem, gemmer vi null og haefter det
-     * simpelthen ikke paa (regel #30: intet opfundet 0).
+     * Store the advice we just gave for THIS model (#101). Only numbers and our
+     * own decision end up here - no user data. The quoted percentiles are taken
+     * from the server's response; if one of them is missing, we store null and
+     * simply do not attach it (rule #30: no invented 0).
      */
-    private void huskRaad(String model, boolean actedVerdict, String maxWait, Map<String, Object> svar) {
-        raadCache.put(model, new Raad(
+    private void rememberAdvice(String model, boolean actedVerdict, String maxWait, Map<String, Object> response) {
+        adviceCache.put(model, new Advice(
                 actedVerdict,
-                Fields.sekunder(maxWait),
-                talEllerNull(svar.get("p50_s")),
-                talEllerNull(svar.get("p90_s"))));
+                Fields.seconds(maxWait),
+                numberOrNull(response.get("p50_s")),
+                numberOrNull(response.get("p90_s"))));
     }
 
-    private static Double talEllerNull(Object v) {
+    private static Double numberOrNull(Object v) {
         return (v instanceof Number n) ? n.doubleValue() : null;
     }
 
     /**
-     * Det seneste raad for en model, eller null. Tilnaermelsen er
-     * seneste-raad-pr-model: det nyeste shouldBatch haefter paa den naeste
-     * afslutning af samme model.
+     * The latest advice for a model, or null. The approximation is
+     * latest-advice-per-model: the newest shouldBatch attaches to the next
+     * completion of the same model.
      */
-    Raad hentRaad(String model) {
-        return raadCache.get(model);
+    Advice getAdvice(String model) {
+        return adviceCache.get(model);
     }
 
-    /** shouldBatch med default=false (koer synkront ved tvivl). */
+    /** shouldBatch with default=false (run synchronously on doubt). */
     public boolean shouldBatch(String model, String maxWait) {
         return shouldBatch(model, maxWait, false, "openai", null, null, null, "p90");
     }
 
-    /** shouldBatch med en eksplicit default. */
+    /** shouldBatch with an explicit default. */
     public boolean shouldBatch(String model, String maxWait, boolean deflt) {
         return shouldBatch(model, maxWait, deflt, "openai", null, null, null, "p90");
     }
@@ -460,14 +476,14 @@ public final class Client {
         return shouldBatch(model, null, false, "openai", null, null, null, "p90");
     }
 
-    // ------------------------------------------------------------- maaling
+    // ------------------------------------------------------------- measurement
 
     /**
-     * Maal eet kald. Afsendelsen sker i baggrunden.
+     * Measure one call. Submission happens in the background.
      *
-     * <p>Ingen undtagelse fra batchwatch naar nogensinde kalderen. Kald
-     * {@code done()} paa den returnerede {@link Tracking} naar kaldet er
-     * faerdigt. For et try-with-blok-idiom, se {@link #track(String, Integer,
+     * <p>No exception from batchwatch ever reaches the caller. Call
+     * {@code done()} on the returned {@link Tracking} when the call is finished.
+     * For a try-with-block idiom, see {@link #track(String, Integer,
      * java.util.function.Consumer)}.
      */
     public Tracking track(String model, String provider, String mode, int requests,
@@ -477,7 +493,7 @@ public final class Client {
         return t;
     }
 
-    /** track med defaults provider "openai", mode "batch", requests 1. */
+    /** track with defaults provider "openai", mode "batch", requests 1. */
     public Tracking track(String model, Integer inputTokens) {
         return track(model, "openai", "batch", 1, inputTokens, null);
     }
@@ -487,20 +503,20 @@ public final class Client {
     }
 
     /**
-     * Maal eet kald med en callback. Fungerer som Python-kontekstmanageren:
-     * lukker maalingen for dig, ogsaa paa fejl-stien. En undtagelse fra din
-     * egen blok optages som "failed" og kastes videre uroert - vi sluger vores
-     * egne fejl, aldrig kalderens.
+     * Measure one call with a callback. Works like the Python context manager:
+     * it closes the measurement for you, including on the error path. An
+     * exception from your own block is recorded as "failed" and re-thrown
+     * untouched - we swallow our own errors, never the caller's.
      */
-    public Tracking track(String model, Integer inputTokens, Consumer<Tracking> blok) {
+    public Tracking track(String model, Integer inputTokens, Consumer<Tracking> block) {
         Tracking t = track(model, inputTokens);
         try {
-            blok.accept(t);
+            block.accept(t);
         } catch (RuntimeException | Error e) {
             t.done(null, "failed", null);
             throw e;
         }
-        if (!t.afsluttet()) {
+        if (!t.finished()) {
             t.done();
         }
         return t;
@@ -509,94 +525,98 @@ public final class Client {
     // --------------------------------------------------------------- spool
 
     /**
-     * Send alt der venter paa disken. Returnerer antallet accepteret.
+     * Send everything waiting on disk. Returns the number accepted.
      *
-     * <p>Synkron og sikker at kalde fra en shutdown-hook. Kaster aldrig. Poster
-     * serveren afviser som ugyldige droppes - de bliver aldrig gyldige - og
-     * antallet logges.
+     * <p>Synchronous and safe to call from a shutdown hook. Never throws.
+     * Records the server rejects as invalid are dropped - they never become
+     * valid - and the count is logged.
      */
     public int flushSpool(Double timeout) {
         if (spool == null || !enabled) {
             return 0;
         }
-        List<Map<String, Object>> poster = spool.take();
-        if (poster.isEmpty()) {
+        List<Map<String, Object>> records = spool.take();
+        if (records.isEmpty()) {
             return 0;
         }
-        int sendt = 0;
-        List<Map<String, Object>> rest = new ArrayList<>(poster);
+        int sent = 0;
+        List<Map<String, Object>> rest = new ArrayList<>(records);
         while (!rest.isEmpty()) {
             int n = Math.min(Fields.MAX_BATCH, rest.size());
-            List<Map<String, Object>> gruppe = new ArrayList<>(rest.subList(0, n));
-            List<Map<String, Object>> videre = new ArrayList<>(rest.subList(n, rest.size()));
+            List<Map<String, Object>> group = new ArrayList<>(rest.subList(0, n));
+            List<Map<String, Object>> remaining = new ArrayList<>(rest.subList(n, rest.size()));
             Map<String, Object> r;
             try {
                 double t = (timeout != null) ? timeout : Math.max(this.timeout, 10.0);
-                r = kald("/v1/calls/complete", "POST", gruppe, t);
+                // The key is derived from the group itself: a replay after a
+                // crash chunks the records identically (the spool preserves
+                // order), so the key is the same and the server dedups the
+                // double write.
+                r = call("/v1/calls/complete", "POST", group, t, Fields.idemComplete(group));
             } catch (Exception e) {
-                debug("batchwatch: spool kunne ikke sendes: " + e);
-                // Gruppen der fejlede bliver liggende sammen med resten.
-                List<Map<String, Object>> tilbage = new ArrayList<>(gruppe);
-                tilbage.addAll(videre);
-                spool.keep(tilbage);
-                return sendt;
+                debug("batchwatch: spool could not be sent: " + e);
+                // The group that failed stays put together with the rest.
+                List<Map<String, Object>> leftover = new ArrayList<>(group);
+                leftover.addAll(remaining);
+                spool.keep(leftover);
+                return sent;
             }
-            sendt += tal(r, "accepted");
-            int afvist = tal(r, "rejected");
-            if (afvist > 0) {
-                debug("batchwatch: " + afvist + " spoolede maalinger blev afvist og er droppet");
+            sent += intField(r, "accepted");
+            int rejected = intField(r, "rejected");
+            if (rejected > 0) {
+                debug("batchwatch: " + rejected + " spooled measurements were rejected and dropped");
             }
-            rest = videre;
+            rest = remaining;
         }
         spool.keep(new ArrayList<>());
-        debug("batchwatch: " + sendt + " spoolede maalinger sendt");
-        return sendt;
+        debug("batchwatch: " + sent + " spooled measurements sent");
+        return sent;
     }
 
-    /** flushSpool uden en eksplicit timeout. */
+    /** flushSpool without an explicit timeout. */
     public int flushSpool() {
         return flushSpool(null);
     }
 
     /**
-     * Kaldes fra baggrundstraaden EFTER et vellykket kald - saa ved vi at
-     * netvaerket er oppe lige nu, og vi undgaar at hamre paa en server der
-     * alligevel ikke svarer.
+     * Called from the background thread AFTER a successful call - so we know the
+     * network is up right now, and we avoid hammering a server that will not
+     * answer anyway.
      */
-    void maaskeToemSpool() {
+    void maybeDrainSpool() {
         if (spool == null) {
             return;
         }
-        double nu = monotonic();
-        synchronized (spoolLaas) {
-            if (nu - spoolSidst < Fields.SPOOL_INTERVAL_S) {
+        double now = monotonic();
+        synchronized (spoolLock) {
+            if (now - spoolLast < Fields.SPOOL_INTERVAL_S) {
                 return;
             }
-            spoolSidst = nu;
+            spoolLast = now;
         }
         try {
             flushSpool();
         } catch (Exception e) {
-            debug("batchwatch: spooltoemning fejlede: " + e);
+            debug("batchwatch: spool drain failed: " + e);
         }
     }
 
-    /** Gem en FAERDIG maaling der ikke kunne afleveres. */
-    void spoolMaaling(Map<String, Object> krop) {
+    /** Store a FINISHED measurement that could not be delivered. */
+    void spoolMeasurement(Map<String, Object> body) {
         if (spool != null) {
-            spool.append(krop);
+            spool.append(body);
         } else {
-            debug("batchwatch: maalingen gik tabt (ingen spool)");
+            debug("batchwatch: the measurement was lost (no spool)");
         }
     }
 
-    // ----------------------------------------------------------------- privat
+    // ----------------------------------------------------------------- private
 
-    private static int tal(Map<String, Object> r, String noegle) {
+    private static int intField(Map<String, Object> r, String key) {
         if (r == null) {
             return 0;
         }
-        Object v = r.get(noegle);
+        Object v = r.get(key);
         if (v instanceof Number n) {
             return n.intValue();
         }
@@ -611,31 +631,32 @@ public final class Client {
         return System.nanoTime() / 1_000_000_000.0;
     }
 
-    void debug(String besked) {
+    void debug(String message) {
         if (logger != null) {
-            logger.accept(besked);
+            logger.accept(message);
         }
     }
 
-    // ------------------------------------------------------------ delt genvej
+    // ------------------------------------------------------------ shared shortcut
 
-    private static volatile Client standard;
+    private static volatile Client shared;
 
     /**
-     * Genvej der bruger en delt standard-klient, til at komme hurtigt i gang.
+     * Shortcut that uses a shared default client, to get going quickly.
      *
-     * <p>Kaldes {@code trackDefault} og ikke {@code track}: Java tillader ikke
-     * en statisk og en instans-metode med samme signatur i samme klasse, saa
-     * modul-genvejen (Python's/Ruby's fri {@code track}) faar sit eget navn.
+     * <p>Named {@code trackDefault} and not {@code track}: Java does not allow a
+     * static and an instance method with the same signature in the same class,
+     * so the module shortcut (Python's/Ruby's free {@code track}) gets its own
+     * name.
      */
     public static Tracking trackDefault(String model, Integer inputTokens) {
-        if (standard == null) {
+        if (shared == null) {
             synchronized (Client.class) {
-                if (standard == null) {
-                    standard = new Client();
+                if (shared == null) {
+                    shared = new Client();
                 }
             }
         }
-        return standard.track(model, inputTokens);
+        return shared.track(model, inputTokens);
     }
 }

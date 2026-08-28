@@ -1,30 +1,31 @@
 # frozen_string_literal: true
 
-# Udfaldsmaaling (#101): raadet vi gav haeftes paa den senere afslutning.
+# Outcome measurement (#101): the advice we gave is attached to the later
+# completion.
 #
-# Saa serveren senere kan vise "vores p90 holdt X% af tiden", skal klienten
-# huske hvad den anbefalede - og haefte det paa afslutningen af det SAMME job.
-# Korrelationen er en dokumenteret tilnaermelse: seneste-raad-pr-model.
+# So the server can later show "our p90 held X% of the time", the client must
+# remember what it recommended - and attach it to the completion of the SAME
+# job. The correlation is a documented approximation: latest-advice-per-model.
 #
-# Ingen ny PII: kun modellen, tiderne vi allerede sender, og de tal vi selv
-# fik tilbage fra serveren. Har vi intet raad, haefter vi ingenting - og slet
-# ikke et opfundet nul.
+# No new PII: only the model, the times we already send, and the numbers we got
+# back from the server ourselves. If we have no advice, we attach nothing - and
+# certainly not an invented zero.
 require_relative "test_helper"
 
 class TestVerdictAccuracy < Minitest::Test
-  include ReneOmgivelser
+  include CleanEnv
 
-  # should-i-batch-svar med rigtige percentiler at citere.
-  RAADSVAR = { "verdict" => "run_batch", "p50_s" => 1234.0, "p90_s" => 5678.0, "p95_s" => 9000.0 }.freeze
+  # A should-i-batch response with real percentiles to quote.
+  ADVICE_RESPONSE = { "verdict" => "run_batch", "p50_s" => 1234.0, "p90_s" => 5678.0, "p95_s" => 9000.0 }.freeze
 
-  def sidste_afslutning(server)
-    kald = server.kald_til("/v1/calls/c_", "PATCH")
-    refute_empty kald, "ingen afslutning fanget - testen beviser intet"
-    kald.last[:body]
+  def last_completion(server)
+    calls = server.calls_to("/v1/calls/c_", "PATCH")
+    refute_empty calls, "no completion captured - the test proves nothing"
+    calls.last[:body]
   end
 
-  def test_afslutning_baerer_raadet_efter_should_batch
-    server = FalskServer.new(svar: { "/v1/should-i-batch" => RAADSVAR })
+  def test_completion_carries_the_advice_after_should_batch
+    server = FakeServer.new(responses: { "/v1/should-i-batch" => ADVICE_RESPONSE })
     bw = Batchwatch::Client.new(base_url: server.url, timeout: 2.0)
 
     assert_equal true, bw.should_batch("gpt-5.6-sol", max_wait: "15m")
@@ -32,49 +33,49 @@ class TestVerdictAccuracy < Minitest::Test
     bw.track("gpt-5.6-sol", input_tokens: 9720) { |t| t.done(output_tokens: 4519) }
     assert bw.flush(timeout: 5.0)
 
-    krop = sidste_afslutning(server)
-    assert_equal true, krop["acted_verdict"]
-    assert_equal 900.0, krop["deadline_s"]          # 15m -> 900 s
-    assert_equal 5678.0, krop["quoted_p90_s"]
-    assert_equal 1234.0, krop["quoted_p50_s"]       # valgfri, men sendt
+    body = last_completion(server)
+    assert_equal true, body["acted_verdict"]
+    assert_equal 900.0, body["deadline_s"]          # 15m -> 900 s
+    assert_equal 5678.0, body["quoted_p90_s"]
+    assert_equal 1234.0, body["quoted_p50_s"]       # optional, but sent
   ensure
-    server&.luk
+    server&.close
   end
 
-  def test_afslutning_uden_forudgaaende_raad_baerer_ingenting
-    server = FalskServer.new
+  def test_completion_without_prior_advice_carries_nothing
+    server = FakeServer.new
     bw = Batchwatch::Client.new(base_url: server.url, timeout: 2.0)
 
-    # Intet should_batch for denne model foerst.
+    # No should_batch for this model first.
     bw.track("gpt-5.6-sol", input_tokens: 9720) { |t| t.done(output_tokens: 4519) }
     assert bw.flush(timeout: 5.0)
 
-    krop = sidste_afslutning(server)
-    %w[acted_verdict deadline_s quoted_p50_s quoted_p90_s].each do |felt|
-      refute krop.key?(felt), "haeftede #{felt} uden noget raad"
+    body = last_completion(server)
+    %w[acted_verdict deadline_s quoted_p50_s quoted_p90_s].each do |field|
+      refute body.key?(field), "attached #{field} without any advice"
     end
   ensure
-    server&.luk
+    server&.close
   end
 
-  def test_raadet_er_pr_model
-    server = FalskServer.new(svar: { "/v1/should-i-batch" => RAADSVAR })
+  def test_the_advice_is_per_model
+    server = FakeServer.new(responses: { "/v1/should-i-batch" => ADVICE_RESPONSE })
     bw = Batchwatch::Client.new(base_url: server.url, timeout: 2.0)
 
     bw.should_batch("gpt-5.6-sol", max_wait: "15m")
 
-    # Afslut en HELT anden model - den har intet raad.
+    # Complete a COMPLETELY different model - it has no advice.
     bw.track("claude-4-haiku", input_tokens: 100) { |t| t.done(output_tokens: 50) }
     assert bw.flush(timeout: 5.0)
 
-    krop = sidste_afslutning(server)
-    refute krop.key?("acted_verdict"), "raadet laekkede paa tvaers af modeller"
+    body = last_completion(server)
+    refute body.key?("acted_verdict"), "the advice leaked across models"
   ensure
-    server&.luk
+    server&.close
   end
 
-  def test_run_sync_giver_acted_verdict_false
-    server = FalskServer.new(svar: { "/v1/should-i-batch" => { "verdict" => "run_sync", "p50_s" => 12.0, "p90_s" => 34.0 } })
+  def test_run_sync_gives_acted_verdict_false
+    server = FakeServer.new(responses: { "/v1/should-i-batch" => { "verdict" => "run_sync", "p50_s" => 12.0, "p90_s" => 34.0 } })
     bw = Batchwatch::Client.new(base_url: server.url, timeout: 2.0)
 
     assert_equal false, bw.should_batch("gpt-5.6-sol", max_wait: "5m")
@@ -82,44 +83,44 @@ class TestVerdictAccuracy < Minitest::Test
     bw.track("gpt-5.6-sol", input_tokens: 10) { |t| t.done(output_tokens: 5) }
     assert bw.flush(timeout: 5.0)
 
-    krop = sidste_afslutning(server)
-    assert_equal false, krop["acted_verdict"]
-    assert_equal 300.0, krop["deadline_s"]
-    assert_equal 34.0, krop["quoted_p90_s"]
+    body = last_completion(server)
+    assert_equal false, body["acted_verdict"]
+    assert_equal 300.0, body["deadline_s"]
+    assert_equal 34.0, body["quoted_p90_s"]
   ensure
-    server&.luk
+    server&.close
   end
 
-  def test_manglende_percentil_udelades_opfindes_ikke
-    server = FalskServer.new(svar: { "/v1/should-i-batch" => { "verdict" => "run_batch", "p50_s" => 7.0 } })
+  def test_a_missing_percentile_is_omitted_not_invented
+    server = FakeServer.new(responses: { "/v1/should-i-batch" => { "verdict" => "run_batch", "p50_s" => 7.0 } })
     bw = Batchwatch::Client.new(base_url: server.url, timeout: 2.0)
 
     bw.should_batch("gpt-5.6-sol", max_wait: "15m")
     bw.track("gpt-5.6-sol", input_tokens: 9720) { |t| t.done(output_tokens: 4519) }
     assert bw.flush(timeout: 5.0)
 
-    krop = sidste_afslutning(server)
-    assert_equal true, krop["acted_verdict"]
-    assert_equal 7.0, krop["quoted_p50_s"]
-    refute krop.key?("quoted_p90_s"), "opfandt en manglende p90"
+    body = last_completion(server)
+    assert_equal true, body["acted_verdict"]
+    assert_equal 7.0, body["quoted_p50_s"]
+    refute body.key?("quoted_p90_s"), "invented a missing p90"
   ensure
-    server&.luk
+    server&.close
   end
 
-  def test_sekunder_tyder_enhederne_ellers_nil
-    assert_equal 900.0, Batchwatch.sekunder("15m")
-    assert_equal 3600.0, Batchwatch.sekunder("1h")
-    assert_equal 30.0, Batchwatch.sekunder("30s")
-    assert_equal 172_800.0, Batchwatch.sekunder("2d")
-    assert_equal 45.0, Batchwatch.sekunder("45")    # blankt tal = sekunder
-    assert_nil Batchwatch.sekunder(nil)
-    assert_nil Batchwatch.sekunder("")
-    assert_nil Batchwatch.sekunder("vroevl")        # uforstaaeligt -> nil, ikke gaet
+  def test_seconds_parses_the_units_else_nil
+    assert_equal 900.0, Batchwatch.seconds("15m")
+    assert_equal 3600.0, Batchwatch.seconds("1h")
+    assert_equal 30.0, Batchwatch.seconds("30s")
+    assert_equal 172_800.0, Batchwatch.seconds("2d")
+    assert_equal 45.0, Batchwatch.seconds("45")    # bare number = seconds
+    assert_nil Batchwatch.seconds(nil)
+    assert_nil Batchwatch.seconds("")
+    assert_nil Batchwatch.seconds("nonsense")      # unintelligible -> nil, not a guess
   end
 
-  def test_raadfelterne_er_paa_tilladelseslisten
-    %w[acted_verdict deadline_s quoted_p50_s quoted_p90_s].each do |felt|
-      assert_includes Batchwatch::TILLADTE_FELTER, felt
+  def test_the_advice_fields_are_on_the_allowlist
+    %w[acted_verdict deadline_s quoted_p50_s quoted_p90_s].each do |field|
+      assert_includes Batchwatch::ALLOWED_FIELDS, field
     end
   end
 end

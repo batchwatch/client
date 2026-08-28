@@ -1,34 +1,34 @@
-//! batchwatch-klienten.
+//! The batchwatch client.
 //!
-//! To regler former denne fil.
+//! Two rules shape this file.
 //!
-//! **Den fejler aldrig opad.** Er batchwatch nede, langsom eller i stykker,
-//! maa kalderens batch-job ikke maerke det. Hvert netvaerkskald sker paa en
-//! baggrundstraad (`std::thread::spawn`) med en kort read/write-timeout paa
-//! socket'en og en bundet connect, og hver fejl bliver slugt og sendt til den
-//! valgfri debug-logger. Den eneste fejl der nogensinde forlader dette modul
-//! er kalderens egen.
+//! **It never fails upward.** If batchwatch is down, slow or broken, the
+//! caller's batch job must not notice. Every network call happens on a
+//! background thread (`std::thread::spawn`) with a short read/write timeout on
+//! the socket and a bounded connect, and every error is swallowed and sent to
+//! the optional debug logger. The only error that ever leaves this module is
+//! the caller's own.
 //!
-//! **Den sender aldrig indhold.** Prompts, svar, systemprompter, tool-kald,
-//! filnavne - intet af det. Kroppen bygges fra en fast tilladelsesliste af
-//! felter: provider, model, mode, endpoint, request-antal, tokental og
-//! tidsstempler. Der er intet felt at putte tekst i, per konstruktion.
+//! **It never sends content.** Prompts, replies, system prompts, tool calls,
+//! file names - none of it. The body is built from a fixed allowlist of fields:
+//! provider, model, mode, endpoint, request count, token counts and timestamps.
+//! There is no field to put text in, by construction.
 //!
 //! ```no_run
 //! use batchwatch::{Batchwatch, Options, TrackOpts, DoneOpts, Advice};
 //!
 //! let bw = Batchwatch::new(Options::default().token("tk_..."));
 //!
-//! // 1) foer du sender: hoerer det her til i koeen?
+//! // 1) before you submit: does this belong in the queue?
 //! if bw.should_batch("gpt-5.6-sol", Advice::default().max_wait("15m")) {
 //!     // job = client.batches.create(...)
 //! } else {
 //!     // answer = client.chat.completions.create(...)
 //! }
 //!
-//! // 2) maal det
+//! // 2) measure it
 //! let t = bw.track("gpt-5.6-sol", TrackOpts::default().input_tokens(9720));
-//! // ... vent paa jobbet ...
+//! // ... wait for the job ...
 //! t.done(DoneOpts::default().output_tokens(4519));
 //! bw.flush();
 //! ```
@@ -43,19 +43,20 @@ use crate::http;
 use crate::json::{self, Value};
 use crate::spool::{Record, Spool};
 
-/// En debug-logger. Kaldes ved hver slugt fejl; intet printes ellers.
+/// A debug logger. Called on every swallowed error; nothing is printed
+/// otherwise.
 pub type Logger = Arc<dyn Fn(&str) + Send + Sync>;
 
-/// Opsaetning af en [`Batchwatch`]-klient. Byg med `Options::default()` og kaed
-/// felterne paa - Rust har ingen navngivne argumenter, saa en lille builder
-/// giver den samme laesbarhed som Python's keyword-argumenter.
+/// Setup for a [`Batchwatch`] client. Build with `Options::default()` and chain
+/// the fields on - Rust has no named arguments, so a small builder gives the
+/// same readability as Python's keyword arguments.
 pub struct Options {
     token: Option<String>,
     base_url: Option<String>,
     timeout: Option<f64>,
     enabled: bool,
     logger: Option<Logger>,
-    // Sti-tilstand: `Unset` -> default; `Off` -> spooling fra; `Path(p)` -> p.
+    // Path state: `Unset` -> default; `Off` -> spooling off; `Path(p)` -> p.
     spool: SpoolChoice,
 }
 
@@ -79,51 +80,51 @@ impl Default for Options {
 }
 
 impl Options {
-    /// API-noeglen. Falder tilbage til `$BATCHWATCH_TOKEN`. Valgfri for at
-    /// maale, paakraevet for at genafspille en spool.
+    /// The API key. Falls back to `$BATCHWATCH_TOKEN`. Optional to measure,
+    /// required to replay a spool.
     pub fn token(mut self, v: impl Into<String>) -> Self {
         self.token = Some(v.into());
         self
     }
 
-    /// Base-URL. Default `$BATCHWATCH_URL` ellers `https://batchwatch.dev`.
+    /// Base URL. Default `$BATCHWATCH_URL` or `https://batchwatch.dev`.
     pub fn base_url(mut self, v: impl Into<String>) -> Self {
         self.base_url = Some(v.into());
         self
     }
 
-    /// Sekunder pr. HTTP-kald. Default `$BATCHWATCH_TIMEOUT` ellers `2.0`.
+    /// Seconds per HTTP call. Default `$BATCHWATCH_TIMEOUT` or `2.0`.
     pub fn timeout(mut self, secs: f64) -> Self {
         self.timeout = Some(secs);
         self
     }
 
-    /// `false` goer hvert netvaerkskald til en no-op.
+    /// `false` makes every network call a no-op.
     pub fn enabled(mut self, v: bool) -> Self {
         self.enabled = v;
         self
     }
 
-    /// En debug-logger for slugte fejl.
+    /// A debug logger for swallowed errors.
     pub fn logger(mut self, f: Logger) -> Self {
         self.logger = Some(f);
         self
     }
 
-    /// Sti til spoolfilen.
+    /// Path to the spool file.
     pub fn spool(mut self, path: impl Into<String>) -> Self {
         self.spool = SpoolChoice::Path(path.into());
         self
     }
 
-    /// Slaa spooling fra uanset alt andet.
+    /// Turn spooling off regardless of everything else.
     pub fn spool_disabled(mut self) -> Self {
         self.spool = SpoolChoice::Off;
         self
     }
 }
 
-/// Klienten. Hver afsendelse er ikke-blokerende og fejler aabent.
+/// The client. Every submission is non-blocking and fails open.
 pub struct Batchwatch {
     token: Option<String>,
     base: String,
@@ -132,49 +133,50 @@ pub struct Batchwatch {
     logger: Logger,
     spool: Option<Arc<Spool>>,
 
-    // Baggrundstraade, saa `flush()` kan vente paa dem. Ryddes op efterhaanden.
+    // Background threads, so `flush()` can wait for them. Cleaned up over time.
     threads: Mutex<Vec<JoinHandle<()>>>,
-    // Sidste selv-toemning af spoolen (monoton). Guarder een-pr-minut.
+    // Last self-drain of the spool (monotonic). Guards one-per-minute.
     spool_last: Mutex<Option<Instant>>,
-    // Sidste raad pr. model (#101). Naar should_batch svarer, gemmer vi her
-    // hvad vi anbefalede + de citerede percentiler, saa den NAESTE afslutning
-    // for samme model kan haefte dem paa. Korrelationen er en dokumenteret
-    // tilnaermelse: seneste-raad-pr-model, ikke pr-job.
-    raad: Mutex<std::collections::HashMap<String, Raad>>,
+    // Last advice per model (#101). When should_batch answers, we store here
+    // what we recommended + the quoted percentiles, so the NEXT completion for
+    // the same model can attach them. The correlation is a documented
+    // approximation: last-advice-per-model, not per-job.
+    last_advice: Mutex<std::collections::HashMap<String, AdviceRecord>>,
 }
 
-/// Det raad vi gav for en model, gemt til den senere afslutning (#101).
+/// The advice we gave for a model, kept for the later completion (#101).
 #[derive(Clone)]
-struct Raad {
+struct AdviceRecord {
     acted_verdict: bool,
-    /// max_wait kalderen spurgte om, i sekunder. `None` hvis vi ikke kunne tyde det.
+    /// The max_wait the caller asked about, in seconds. `None` if we could not
+    /// make sense of it.
     deadline_s: Option<f64>,
     quoted_p50_s: Option<f64>,
     quoted_p90_s: Option<f64>,
 }
 
-impl Raad {
-    /// De felter der maa haeftes paa en afslutning (#101). Kun ikke-`None`
-    /// vaerdier kommer med: mangler en percentil eller en frist, UDELADES
-    /// feltet helt - vi opfinder ikke et nul (regel #30).
-    fn udfaldsfelter(&self) -> Vec<(String, Value)> {
-        let mut ud: Vec<(String, Value)> =
+impl AdviceRecord {
+    /// The fields that may be attached to a completion (#101). Only non-`None`
+    /// values come along: if a percentile or a deadline is missing, the field
+    /// is OMITTED entirely - we do not invent a zero (rule #30).
+    fn outcome_fields(&self) -> Vec<(String, Value)> {
+        let mut out: Vec<(String, Value)> =
             vec![("acted_verdict".to_string(), Value::Bool(self.acted_verdict))];
         if let Some(v) = self.deadline_s {
-            ud.push(("deadline_s".to_string(), Value::Float(v)));
+            out.push(("deadline_s".to_string(), Value::Float(v)));
         }
         if let Some(v) = self.quoted_p50_s {
-            ud.push(("quoted_p50_s".to_string(), Value::Float(v)));
+            out.push(("quoted_p50_s".to_string(), Value::Float(v)));
         }
         if let Some(v) = self.quoted_p90_s {
-            ud.push(("quoted_p90_s".to_string(), Value::Float(v)));
+            out.push(("quoted_p90_s".to_string(), Value::Float(v)));
         }
-        ud
+        out
     }
 }
 
 impl Batchwatch {
-    /// Byg en klient. `enabled` er sand som default.
+    /// Build a client. `enabled` is true by default.
     pub fn new(o: Options) -> Arc<Self> {
         let token = o
             .token
@@ -192,16 +194,16 @@ impl Batchwatch {
 
         let logger: Logger = o.logger.unwrap_or_else(|| Arc::new(|_: &str| {}));
 
-        // Sti: `Unset` -> default; `Off` -> fra; `Path` -> den oplyste sti.
-        let sti: Option<String> = match o.spool {
+        // Path: `Unset` -> default; `Off` -> off; `Path` -> the given path.
+        let path: Option<String> = match o.spool {
             SpoolChoice::Unset => fields::standard_spool(),
             SpoolChoice::Off => None,
             SpoolChoice::Path(p) => Some(p),
         };
 
-        // Uden noegle kan /v1/calls/complete ikke tage imod, saa en spoolfil
-        // ville aldrig kunne sendes. Saa lader vi vaere med at skrive den.
-        let spool = match (&sti, &token) {
+        // Without a key /v1/calls/complete cannot accept, so a spool file could
+        // never be sent. So we simply do not write it.
+        let spool = match (&path, &token) {
             (Some(path), Some(_)) => {
                 let mut s = Spool::new(path);
                 let lg = logger.clone();
@@ -209,10 +211,10 @@ impl Batchwatch {
                 Some(Arc::new(s))
             }
             _ => {
-                if sti.is_some() && token.is_none() {
+                if path.is_some() && token.is_none() {
                     logger(
-                        "batchwatch: ingen token - spool slaaet fra \
-                         (/v1/calls/complete kraever en noegle)",
+                        "batchwatch: no token - spool turned off \
+                         (/v1/calls/complete requires a key)",
                     );
                 }
                 None
@@ -228,11 +230,11 @@ impl Batchwatch {
             spool,
             threads: Mutex::new(Vec::new()),
             spool_last: Mutex::new(None),
-            raad: Mutex::new(std::collections::HashMap::new()),
+            last_advice: Mutex::new(std::collections::HashMap::new()),
         })
     }
 
-    /// Om spooling er aktivt (token til stede og en sti valgt).
+    /// Whether spooling is active (token present and a path chosen).
     pub fn spool_active(&self) -> bool {
         self.spool.is_some()
     }
@@ -245,15 +247,16 @@ impl Batchwatch {
         self.token.as_deref()
     }
 
-    // ------------------------------------------------------------ kerne
+    // -------------------------------------------------------------- core
 
-    /// Eet HTTP-kald. Returnerer `Err` ved fejl - kun de offentlige metoder
-    /// sluger. Svaret parses til et objekt (`None` ved tom krop).
+    /// One HTTP call. Returns `Err` on error - only the public methods
+    /// swallow. The reply is parsed to an object (`None` on an empty body).
     fn call(
         &self,
         path: &str,
         method: &str,
         body: Option<&Value>,
+        idem: Option<&str>,
         timeout: Option<Duration>,
     ) -> Result<Option<Value>, http::HttpError> {
         let to = timeout.unwrap_or(self.timeout);
@@ -266,6 +269,7 @@ impl Batchwatch {
             data.as_deref(),
             self.token.as_deref(),
             &ua,
+            idem,
             to,
         )?;
         if !(200..300).contains(&res.status) {
@@ -278,8 +282,8 @@ impl Batchwatch {
         }
     }
 
-    /// Koer `fn` paa en baggrundstraad. Fejl bliver slugt - dette maa aldrig
-    /// tage kalderens eget kald ned med sig.
+    /// Run `fn` on a background thread. Errors are swallowed - this must never
+    /// take the caller's own call down with it.
     fn background<F>(self: &Arc<Self>, f: F)
     where
         F: FnOnce(Arc<Batchwatch>) + Send + 'static,
@@ -292,15 +296,15 @@ impl Batchwatch {
             f(me);
         });
         let mut guard = self.threads.lock().unwrap_or_else(|e| e.into_inner());
-        // Ryd op i faerdige traade, saa listen ikke vokser uden ende.
+        // Clean up finished threads, so the list does not grow without end.
         guard.retain(|h| !h.is_finished());
         guard.push(handle);
     }
 
-    /// Vent paa udestaaende afsendelser. Kald det foer processen slutter.
+    /// Wait for outstanding submissions. Call it before the process exits.
     pub fn flush(&self) {
-        // Traek listen ud under laasen og join udenfor, saa en baggrundstraad
-        // der selv rydder op ikke deadlocker mod os.
+        // Take the list out under the lock and join outside it, so a background
+        // thread that cleans up itself does not deadlock against us.
         let handles: Vec<JoinHandle<()>> = {
             let mut guard = self.threads.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *guard)
@@ -310,9 +314,9 @@ impl Batchwatch {
         }
     }
 
-    // -------------------------------------------------------- beslutning
+    // ---------------------------------------------------------- decision
 
-    /// Hvad koeen laver lige nu, eller `None` hvis vi ikke kan sige det.
+    /// What the queue is doing right now, or `None` if we cannot tell.
     pub fn wait_now(&self, model: &str, provider: &str, mode: &str) -> Option<Value> {
         let provider = if provider.is_empty() { "openai" } else { provider };
         let mode = if mode.is_empty() { "batch" } else { mode };
@@ -322,7 +326,7 @@ impl Batchwatch {
             enc(model),
             enc(mode)
         );
-        match self.call(&q, "GET", None, None) {
+        match self.call(&q, "GET", None, None, None) {
             Ok(Some(r)) => {
                 if r.get("verdict").and_then(|v| v.as_str()) == Some("insufficient_data") {
                     None
@@ -332,20 +336,19 @@ impl Batchwatch {
             }
             Ok(None) => None,
             Err(e) => {
-                (self.logger)(&format!("batchwatch wait fejlede: {}", e));
+                (self.logger)(&format!("batchwatch wait failed: {}", e));
                 None
             }
         }
     }
 
-    /// Hele dommen. Returnerer `None` hvis vi ikke kan svare.
+    /// The whole verdict. Returns `None` if we cannot answer.
     ///
-    /// `output_tokens` er som regel UKENDT paa dette tidspunkt - modellen
-    /// bestemmer dem. Defaulten er derfor `None`, ikke nul. At sende nul ville
-    /// faa serveren til at regne besparelsen paa nul output, og output koster
-    /// fem til seks gange saa meget som input: svaret ville vaere systematisk
-    /// for lavt, uden at nogen kan se det. Kender du et loft, saa send
-    /// `max_tokens`.
+    /// `output_tokens` is usually UNKNOWN at this point - the model decides
+    /// them. The default is therefore `None`, not zero. Sending zero would make
+    /// the server compute the saving on zero output, and output costs five to
+    /// six times as much as input: the answer would be systematically too low,
+    /// with nobody able to see it. If you know a ceiling, pass `max_tokens`.
     pub fn advice(&self, model: &str, a: &Advice) -> Option<Value> {
         let provider = a.provider.as_deref().unwrap_or("openai");
         let risk = a.risk.as_deref().unwrap_or("p90");
@@ -367,72 +370,72 @@ impl Batchwatch {
         if let Some(w) = &a.max_wait {
             q.push_str(&format!("&max_wait={}", enc(w)));
         }
-        match self.call(&q, "GET", None, None) {
+        match self.call(&q, "GET", None, None, None) {
             Ok(r) => r,
             Err(e) => {
-                (self.logger)(&format!("batchwatch advice fejlede: {}", e));
+                (self.logger)(&format!("batchwatch advice failed: {}", e));
                 None
             }
         }
     }
 
-    /// true/false. Ved enhver tvivl faar du din default (`a.fallback`) tilbage.
+    /// true/false. On any doubt you get your own default (`a.fallback`) back.
     ///
-    /// Vi gaetter aldrig paa kalderens vegne: kan vi ikke svare, faar kalderen
-    /// sin egen forudbestemte vaerdi. Defaulten er `false` - "koer det
-    /// synkront" - som er den sikre maade at tage fejl paa, for et synkront
-    /// kald koster bare mere, mens en uventet otte-timers koe kan tage et
-    /// produkt ned. Dette er det ENESTE synkrone kald i klienten.
+    /// We never guess on the caller's behalf: if we cannot answer, the caller
+    /// gets their own predetermined value. The default is `false` - "run it
+    /// synchronously" - which is the safe way to be wrong, because a synchronous
+    /// call just costs more, while an unexpected eight-hour queue can take a
+    /// product down. This is the ONLY synchronous call in the client.
     pub fn should_batch(&self, model: &str, a: Advice) -> bool {
         let fallback = a.fallback;
         match self.advice(model, &a) {
             None => fallback,
             Some(r) => {
-                let svar = match r.get("verdict").and_then(|v| v.as_str()) {
+                let reply = match r.get("verdict").and_then(|v| v.as_str()) {
                     Some("run_batch") => true,
                     Some("run_sync") | Some("batch_at") => false,
                     _ => fallback,
                 };
-                self.husk_raad(model, svar, a.max_wait.as_deref(), &r);
-                svar
+                self.remember_advice(model, reply, a.max_wait.as_deref(), &r);
+                reply
             }
         }
     }
 
-    /// Gem det raad vi lige gav for DENNE model (#101). Kun tal og vores egen
-    /// beslutning ender her - intet brugerdata. De citerede percentiler tages
-    /// fra serverens svar; mangler et af dem, gemmer vi `None` og haefter det
-    /// simpelthen ikke paa (regel #30: intet opfundet 0).
-    fn husk_raad(&self, model: &str, acted_verdict: bool, max_wait: Option<&str>, svar: &Value) {
-        let raad = Raad {
+    /// Store the advice we just gave for THIS model (#101). Only numbers and
+    /// our own decision end up here - no user data. The quoted percentiles are
+    /// taken from the server's reply; if one of them is missing, we store `None`
+    /// and simply do not attach it (rule #30: no invented 0).
+    fn remember_advice(&self, model: &str, acted_verdict: bool, max_wait: Option<&str>, reply: &Value) {
+        let record = AdviceRecord {
             acted_verdict,
-            deadline_s: max_wait.and_then(fields::sekunder),
-            quoted_p50_s: svar.get("p50_s").and_then(|v| v.as_f64()),
-            quoted_p90_s: svar.get("p90_s").and_then(|v| v.as_f64()),
+            deadline_s: max_wait.and_then(fields::parse_seconds),
+            quoted_p50_s: reply.get("p50_s").and_then(|v| v.as_f64()),
+            quoted_p90_s: reply.get("p90_s").and_then(|v| v.as_f64()),
         };
-        let mut guard = self.raad.lock().unwrap_or_else(|e| e.into_inner());
-        guard.insert(model.to_string(), raad);
+        let mut guard = self.last_advice.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(model.to_string(), record);
     }
 
-    /// Det seneste raad for en model, eller `None`. Tilnaermelsen er
-    /// seneste-raad-pr-model: det nyeste should_batch haefter paa den naeste
-    /// afslutning af samme model.
-    fn hent_raad(&self, model: &str) -> Option<Raad> {
-        let guard = self.raad.lock().unwrap_or_else(|e| e.into_inner());
+    /// The most recent advice for a model, or `None`. The approximation is
+    /// last-advice-per-model: the newest should_batch attaches to the next
+    /// completion of the same model.
+    fn recall_advice(&self, model: &str) -> Option<AdviceRecord> {
+        let guard = self.last_advice.lock().unwrap_or_else(|e| e.into_inner());
         guard.get(model).cloned()
     }
 
-    // ----------------------------------------------------------- maaling
+    // --------------------------------------------------------- measurement
 
-    /// Maal eet kald. Afsendelsen sker i baggrunden; returnerer med det samme.
-    /// Luk maalingen med [`Tracking::done`].
+    /// Measure one call. The submission happens in the background; returns
+    /// immediately. Close the measurement with [`Tracking::done`].
     pub fn track(self: &Arc<Self>, model: &str, opts: TrackOpts) -> Tracking {
         Tracking::start(Arc::clone(self), model, opts)
     }
 
-    /// Maal eet kald og luk maalingen for dig, som `failed` hvis `f` returnerer
-    /// en fejl - og fejlen returneres uroert. Vi sluger vores egne fejl, aldrig
-    /// kalderens.
+    /// Measure one call and close the measurement for you, as `failed` if `f`
+    /// returns an error - and the error is returned untouched. We swallow our
+    /// own errors, never the caller's.
     pub fn measure<T, E, F>(self: &Arc<Self>, model: &str, opts: TrackOpts, f: F) -> Result<T, E>
     where
         F: FnOnce(&Tracking) -> Result<T, E>,
@@ -450,20 +453,20 @@ impl Batchwatch {
         }
     }
 
-    // ------------------------------------------------------------- spool
+    // ---------------------------------------------------------------- spool
 
-    /// Send alt der venter paa disken. Returnerer antallet accepteret.
+    /// Send everything waiting on disk. Returns the number accepted.
     ///
-    /// Synkron og sikker at kalde fra en shutdown-hook. Kaster aldrig. Poster
-    /// serveren afviser som ugyldige droppes - de bliver aldrig gyldige - og
-    /// antallet logges.
+    /// Synchronous and safe to call from a shutdown hook. Never throws. Records
+    /// the server rejects as invalid are dropped - they never become valid -
+    /// and the count is logged.
     pub fn flush_spool(&self, timeout: Option<Duration>) -> usize {
         let spool = match &self.spool {
             Some(s) if self.enabled => s,
             _ => return 0,
         };
-        let poster = spool.take();
-        if poster.is_empty() {
+        let records = spool.take();
+        if records.is_empty() {
             return 0;
         }
         let to = timeout.unwrap_or_else(|| {
@@ -475,53 +478,57 @@ impl Batchwatch {
             }
         });
 
-        let mut sendt = 0usize;
-        let mut rest: Vec<Record> = poster;
+        let mut sent = 0usize;
+        let mut rest: Vec<Record> = records;
         while !rest.is_empty() {
             let n = MAX_BATCH.min(rest.len());
-            let gruppe: Vec<Record> = rest.drain(..n).collect();
+            let group: Vec<Record> = rest.drain(..n).collect();
+            // The key is derived from the group itself: a replay after a crash
+            // chunks the records identically (the spool preserves order), so
+            // the key is the same and the server dedups the double write.
+            let idem = fields::idem_complete(&group);
             let body = Value::Array(
-                gruppe
+                group
                     .iter()
                     .map(|r| Value::Object(r.clone()))
                     .collect(),
             );
-            match self.call("/v1/calls/complete", "POST", Some(&body), Some(to)) {
+            match self.call("/v1/calls/complete", "POST", Some(&body), idem.as_deref(), Some(to)) {
                 Ok(r) => {
                     if let Some(v) = r {
                         if let Some(acc) = v.get("accepted").and_then(|x| x.as_i64()) {
-                            sendt += acc.max(0) as usize;
+                            sent += acc.max(0) as usize;
                         }
-                        let afvist = v
+                        let rejected = v
                             .get("rejected")
                             .and_then(|x| x.as_i64())
                             .unwrap_or(0);
-                        if afvist > 0 {
+                        if rejected > 0 {
                             (self.logger)(&format!(
-                                "batchwatch: {} spoolede maalinger blev afvist og er droppet",
-                                afvist
+                                "batchwatch: {} spooled measurements were rejected and dropped",
+                                rejected
                             ));
                         }
                     }
                 }
                 Err(e) => {
-                    (self.logger)(&format!("batchwatch: spool kunne ikke sendes: {}", e));
-                    // Gruppen der fejlede bliver liggende sammen med resten.
-                    let mut keep = gruppe;
+                    (self.logger)(&format!("batchwatch: spool could not be sent: {}", e));
+                    // The group that failed stays put together with the rest.
+                    let mut keep = group;
                     keep.extend(rest);
                     spool.keep(&keep);
-                    return sendt;
+                    return sent;
                 }
             }
         }
         spool.keep(&[]);
-        (self.logger)(&format!("batchwatch: {} spoolede maalinger sendt", sendt));
-        sendt
+        (self.logger)(&format!("batchwatch: {} spooled measurements sent", sent));
+        sent
     }
 
-    /// Kaldes fra baggrundstraaden EFTER et vellykket kald - saa ved vi at
-    /// netvaerket er oppe lige nu, og vi undgaar at hamre paa en server der
-    /// alligevel ikke svarer. Hoejst een gang i minuttet.
+    /// Called from the background thread AFTER a successful call - so we know
+    /// the network is up right now, and we avoid hammering a server that is not
+    /// answering anyway. At most once a minute.
     fn maybe_drain_spool(&self) {
         if self.spool.is_none() {
             return;
@@ -539,20 +546,20 @@ impl Batchwatch {
         self.flush_spool(None);
     }
 
-    /// Gem en FAERDIG maaling der ikke kunne afleveres.
-    fn spool_measurement(&self, krop: Record) {
+    /// Store a COMPLETED measurement that could not be delivered.
+    fn spool_measurement(&self, body: Record) {
         match &self.spool {
             Some(s) => {
-                s.append(&krop);
+                s.append(&body);
             }
-            None => (self.logger)("batchwatch: maalingen gik tabt (ingen spool)"),
+            None => (self.logger)("batchwatch: the measurement was lost (no spool)"),
         }
     }
 }
 
-/// Query for [`Batchwatch::advice`] / [`Batchwatch::should_batch`]. Byg med
-/// `Advice::default()` og kaed felterne paa. `output_tokens` udelades naar
-/// `None` - send det aldrig som 0 med mindre du mener 0.
+/// Query for [`Batchwatch::advice`] / [`Batchwatch::should_batch`]. Build with
+/// `Advice::default()` and chain the fields on. `output_tokens` is omitted when
+/// `None` - never send it as 0 unless you mean 0.
 #[derive(Default, Clone)]
 pub struct Advice {
     max_wait: Option<String>,
@@ -589,16 +596,16 @@ impl Advice {
         self.max_tokens = Some(v);
         self
     }
-    /// Vaerdien [`Batchwatch::should_batch`] returnerer naar vi ikke kan svare.
-    /// Default `false` = "koer det synkront".
+    /// The value [`Batchwatch::should_batch`] returns when we cannot answer.
+    /// Default `false` = "run it synchronously".
     pub fn fallback(mut self, v: bool) -> Self {
         self.fallback = v;
         self
     }
 }
 
-/// Opsaetning af en maaling. `input_tokens` er `Option`, saa et ukendt antal
-/// bliver til `null` paa traaden.
+/// Setup for a measurement. `input_tokens` is an `Option`, so an unknown count
+/// becomes `null` on the wire.
 #[derive(Default, Clone)]
 pub struct TrackOpts {
     provider: Option<String>,
@@ -631,9 +638,9 @@ impl TrackOpts {
     }
 }
 
-/// Luk-opsaetning. `output_tokens` er `Option`: lad den vaere `None` naar du
-/// ikke kender den, saa sendes den som `null`, aldrig 0. Brug
-/// `output_tokens(0)` for et eksplicit nul.
+/// Close setup. `output_tokens` is an `Option`: leave it `None` when you do not
+/// know it, and it is sent as `null`, never 0. Use `output_tokens(0)` for an
+/// explicit zero.
 #[derive(Default, Clone)]
 pub struct DoneOpts {
     output_tokens: Option<u64>,
@@ -656,21 +663,21 @@ impl DoneOpts {
     }
 }
 
-/// Delt tilstand for een maaling i luften. `id`'et fra start-kaldet landes af
-/// baggrundstraaden; afslutningen venter kort paa det.
+/// Shared state for one measurement in flight. The `id` from the start call is
+/// landed by the background thread; the completion waits briefly for it.
 struct Shared {
     id: Mutex<Option<String>>,
-    // Signaleres naar start-kaldet er resolveret (id sat eller ej).
+    // Signalled when the start call has resolved (id set or not).
     id_ready: (Mutex<bool>, Condvar),
     finished: AtomicBool,
 }
 
-/// Haandtag for een maaling i luften. Returneret af [`Batchwatch::track`].
-/// Sikker at kalde [`Tracking::done`] fra enhver traad; `done` er idempotent.
+/// Handle for one measurement in flight. Returned by [`Batchwatch::track`].
+/// [`Tracking::done`] is safe to call from any thread; `done` is idempotent.
 pub struct Tracking {
     bw: Arc<Batchwatch>,
-    // Basiskroppen (provider/model/mode/requests/endpoint) i fast raekkefoelge.
-    krop: Vec<(String, Value)>,
+    // The base body (provider/model/mode/requests/endpoint) in fixed order.
+    body: Vec<(String, Value)>,
     input_tokens: Mutex<Option<u64>>,
     t0: f64,
     shared: Arc<Shared>,
@@ -686,7 +693,7 @@ impl Tracking {
             _ => Value::Null,
         };
 
-        let krop: Vec<(String, Value)> = vec![
+        let body: Vec<(String, Value)> = vec![
             ("provider".to_string(), Value::Str(provider)),
             ("model".to_string(), Value::Str(model.to_string())),
             ("mode".to_string(), Value::Str(mode)),
@@ -702,32 +709,35 @@ impl Tracking {
 
         let t = Tracking {
             bw: Arc::clone(&bw),
-            krop,
+            body,
             input_tokens: Mutex::new(opts.input_tokens),
             t0: fields::now_s(),
             shared: Arc::clone(&shared),
         };
 
         if !bw.enabled {
-            // Intet at vente paa.
+            // Nothing to wait for.
             Self::signal_id_ready(&shared);
             return t;
         }
 
-        // Byg start-kroppen NU, paa kalderens traad, saa tidsstemplet er den
-        // rigtige afsendelsestid.
-        let mut start_body = t.krop.clone();
+        // Build the start body NOW, on the caller's thread, so the timestamp is
+        // the real submission time.
+        let mut start_body = t.body.clone();
         start_body.push((
             "input_tokens".to_string(),
             int_or_null(*t.input_tokens.lock().unwrap()),
         ));
         start_body.push(("started_at".to_string(), Value::Str(fields::iso(t.t0))));
-        let start_body = fields::rens(start_body);
+        let start_body = fields::strip(start_body);
+        // The key is derived from the start body, so it is deterministic per
+        // record.
+        let start_idem = fields::idem_start(&start_body);
 
         let shared_bg = Arc::clone(&shared);
         bw.background(move |bw| {
             let body = Value::Object(start_body);
-            let result = bw.call("/v1/calls", "POST", Some(&body), None);
+            let result = bw.call("/v1/calls", "POST", Some(&body), Some(&start_idem), None);
             match result {
                 Ok(Some(r)) => {
                     if let Some(id) = r.get("id").and_then(|v| v.as_str()) {
@@ -743,7 +753,7 @@ impl Tracking {
                     Self::signal_id_ready(&shared_bg);
                 }
                 Err(e) => {
-                    (bw.logger)(&format!("batchwatch utilgaengelig: {}", e));
+                    (bw.logger)(&format!("batchwatch unavailable: {}", e));
                     Self::signal_id_ready(&shared_bg);
                 }
             }
@@ -759,24 +769,24 @@ impl Tracking {
         cvar.notify_all();
     }
 
-    /// Opdater tokental naar det foerst kendes efter afsendelsen.
+    /// Update the token count when it is only known after submission.
     pub fn started(&self, input_tokens: u64) {
         *self.input_tokens.lock().unwrap() = Some(input_tokens);
     }
 
-    /// Luk maalingen. Sikker at kalde mere end een gang; kun det foerste kald
-    /// goer noget.
+    /// Close the measurement. Safe to call more than once; only the first call
+    /// does anything.
     ///
-    /// `output_tokens` bliver `null` naar `None`. Den defaultes aldrig til nul:
-    /// nul er en maaling, fravaer er ikke, og serveren priser dem forskelligt
-    /// med vilje.
+    /// `output_tokens` becomes `null` when `None`. It is never defaulted to
+    /// zero: zero is a measurement, absence is not, and the server prices them
+    /// differently on purpose.
     pub fn done(&self, opts: DoneOpts) {
         if self
             .shared
             .finished
             .swap(true, Ordering::SeqCst)
         {
-            return; // allerede afsluttet
+            return; // already closed
         }
 
         let end = fields::now_s();
@@ -785,64 +795,68 @@ impl Tracking {
         let ttfb_ms = opts.ttfb_ms;
         let input_tokens = *self.input_tokens.lock().unwrap();
         let t0 = self.t0;
-        let krop = self.krop.clone();
+        let body = self.body.clone();
         let shared = Arc::clone(&self.shared);
 
-        // Udfaldsmaalingen (#101): det seneste raad for DENNE model, haeftet
-        // paa afslutningen. Intet raad -> tomt -> felterne udelades helt.
-        let model = krop
+        // The outcome measurement (#101): the most recent advice for THIS model,
+        // attached to the completion. No advice -> empty -> the fields are
+        // omitted entirely.
+        let model = body
             .iter()
             .find(|(k, _)| k == "model")
             .and_then(|(_, v)| v.as_str())
             .unwrap_or("")
             .to_string();
-        let raad_felter: Vec<(String, Value)> = self
+        let advice_fields: Vec<(String, Value)> = self
             .bw
-            .hent_raad(&model)
-            .map(|r| r.udfaldsfelter())
+            .recall_advice(&model)
+            .map(|r| r.outcome_fields())
             .unwrap_or_default();
 
         self.bw.background(move |bw| {
-            // Vent kort paa at id'et lander fra start-kaldet.
+            // Wait briefly for the id to land from the start call.
             wait_id_ready(&shared, Duration::from_secs_f64(ID_WAIT_S));
             let id = shared.id.lock().unwrap().clone();
 
-            // Den fulde krop til /v1/calls/complete-fald-tilbage og spool.
-            let mut full = krop.clone();
+            // The full body for the /v1/calls/complete fallback and the spool.
+            let mut full = body.clone();
             full.push(("input_tokens".to_string(), int_or_null(input_tokens)));
             full.push(("output_tokens".to_string(), int_or_null(output_tokens)));
             full.push(("status".to_string(), Value::Str(status.clone())));
             full.push(("started_at".to_string(), Value::Str(fields::iso(t0))));
             full.push(("ended_at".to_string(), Value::Str(fields::iso(end))));
             full.push(("ttfb_ms".to_string(), int_or_null(ttfb_ms)));
-            full.extend(raad_felter.iter().cloned());
-            let full = fields::rens(full);
+            full.extend(advice_fields.iter().cloned());
+            let full = fields::strip(full);
 
             if let Some(id) = id {
                 if !id.is_empty() {
-                    let mut patch_par = vec![
+                    let mut patch_pairs = vec![
                         ("status".to_string(), Value::Str(status.clone())),
                         ("output_tokens".to_string(), int_or_null(output_tokens)),
                         ("ttfb_ms".to_string(), int_or_null(ttfb_ms)),
                         ("ended_at".to_string(), Value::Str(fields::iso(end))),
                     ];
-                    patch_par.extend(raad_felter.iter().cloned());
-                    let patch = fields::rens(patch_par);
+                    patch_pairs.extend(advice_fields.iter().cloned());
+                    let patch = fields::strip(patch_pairs);
                     let patch_body = Value::Object(patch);
+                    // No key: PATCH /v1/calls/{id} is not one of the server's
+                    // idempotent write routes (the id addresses the row itself).
                     match bw.call(
                         &format!("/v1/calls/{}", id),
                         "PATCH",
                         Some(&patch_body),
                         None,
+                        None,
                     ) {
                         Ok(_) => return,
                         Err(e) => {
-                            // Serveren har allerede starten. En spoolet
-                            // genindsendelse kan derfor give en dublet hvis
-                            // PATCH'en naaede frem alligevel - valgt med vilje:
-                            // en dublet kan ses i datasaettet, en tabt maaling
-                            // kan ikke.
-                            (bw.logger)(&format!("batchwatch: PATCH fejlede ({}) - spooler", e));
+                            // The server already has the start. A spooled
+                            // resubmission could therefore create a duplicate if
+                            // the PATCH did reach after all - chosen on purpose:
+                            // a duplicate can be seen in the dataset, a lost
+                            // measurement cannot.
+                            (bw.logger)(&format!("batchwatch: PATCH failed ({}) - spooling", e));
                             bw.spool_measurement(full);
                             return;
                         }
@@ -850,27 +864,30 @@ impl Tracking {
                 }
             }
 
-            // Start-kaldet naaede aldrig frem. Send hele maalingen paa een gang.
+            // The start call never got through. Send the whole measurement at
+            // once. The key is derived from the measurement, so a later spool
+            // replay of exactly this record carries the SAME key and is deduped
+            // (#30).
+            let complete_idem = fields::idem_complete(std::slice::from_ref(&full));
             let complete_body = Value::Object(full.clone());
-            match bw.call("/v1/calls/complete", "POST", Some(&complete_body), None) {
+            match bw.call("/v1/calls/complete", "POST", Some(&complete_body), complete_idem.as_deref(), None) {
                 Ok(_) => {}
                 Err(e) => {
-                    (bw.logger)(&format!("batchwatch: complete fejlede ({}) - spooler", e));
+                    (bw.logger)(&format!("batchwatch: complete failed ({}) - spooling", e));
                     bw.spool_measurement(full);
                 }
             }
         });
     }
 
-    /// Optag jobbet som ikke gennemfoert. En uafsluttet ventetid er ikke en
-    /// ventetid.
+    /// Record the job as not completed. An unfinished wait is not a wait.
     pub fn failed(&self, status: &str) {
         let s = if status.is_empty() { "failed" } else { status };
         self.done(DoneOpts::default().status(s));
     }
 }
 
-/// Vent op til `d` paa at start-kaldet resolverer.
+/// Wait up to `d` for the start call to resolve.
 fn wait_id_ready(shared: &Shared, d: Duration) {
     let (lock, cvar) = &shared.id_ready;
     let mut ready = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -887,8 +904,8 @@ fn wait_id_ready(shared: &Shared, d: Duration) {
     }
 }
 
-/// Et `Option<u64>` til enten tallet eller literal `null`. Hele token-pointer-
-/// disciplinen bor her: `None` -> `null`, `Some(0)` -> 0.
+/// An `Option<u64>` to either the number or literal `null`. The whole
+/// token-pointer discipline lives here: `None` -> `null`, `Some(0)` -> 0.
 fn int_or_null(v: Option<u64>) -> Value {
     match v {
         Some(n) => Value::Int(n as i64),
@@ -896,8 +913,8 @@ fn int_or_null(v: Option<u64>) -> Value {
     }
 }
 
-/// URL-encode en query-vaerdi (percent-encoding af alt der ikke er et
-/// uforbeholdent tegn). Hand-rullet, saa vi holder os til std.
+/// URL-encode a query value (percent-encoding everything that is not an
+/// unreserved char). Hand-rolled, so we stick to std.
 fn enc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {

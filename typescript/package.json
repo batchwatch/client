@@ -1,6 +1,6 @@
 {
   "name": "batchwatch",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Client for batchwatch.dev - measure queue time on LLM batch APIs without ever blocking your job",
   "license": "MIT",
   "author": "Andreas Graae",

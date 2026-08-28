@@ -1,10 +1,10 @@
-//! Faelles testudstyr.
+//! Shared test harness.
 //!
-//! Testene koerer mod en RIGTIG HTTP-server paa loopback (`std::net::TcpListener`),
-//! ikke mod en stubbet transport. Det er netvaerksopfoerslen der skal bevises -
-//! saa skal netvaerket ogsaa vaere med. Alt binder til port 0 (en efemer port
-//! valgt af OS'et), saa en fast port ikke kan goere testen flaky af grunde der
-//! intet har med batchwatch at goere.
+//! The tests run against a REAL HTTP server on loopback (`std::net::TcpListener`),
+//! not against a stubbed transport. It is network behaviour that must be proven -
+//! so the network has to be in it too. Everything binds to port 0 (an ephemeral
+//! port chosen by the OS), so a fixed port cannot make the test flaky for reasons
+//! that have nothing to do with batchwatch.
 
 #![allow(dead_code)]
 
@@ -18,20 +18,20 @@ use std::time::{Duration, Instant};
 
 use batchwatch::json::{self, Value};
 
-/// Eet request som fake-serveren saa.
+/// One request the fake server saw.
 #[derive(Clone, Debug)]
 pub struct Captured {
     pub method: String,
-    /// Sti inkl. query-streng ("request URI").
+    /// Path incl. query string ("request URI").
     pub path: String,
     pub headers: HashMap<String, String>,
-    /// Parsed JSON-krop (objekt, array eller null).
+    /// Parsed JSON body (object, array or null).
     pub body: Option<Value>,
     pub raw: String,
 }
 
 impl Captured {
-    /// Kroppen som et objekts par, hvis den var et objekt.
+    /// The body as an object's pairs, if it was an object.
     pub fn object_pairs(&self) -> Option<Vec<(String, Value)>> {
         match &self.body {
             Some(Value::Object(pairs)) => Some(pairs.clone()),
@@ -40,8 +40,8 @@ impl Captured {
     }
 }
 
-/// En batchwatch-server der optager alt hvad den faar og svarer med et
-/// stubbet body. Konfigurer `svar`/`status` for at overstyre standardsvar.
+/// A batchwatch server that records everything it gets and answers with a
+/// stubbed body. Configure `replies`/`status` to override the default replies.
 pub struct FakeServer {
     pub url: String,
     calls: Arc<Mutex<Vec<Captured>>>,
@@ -52,8 +52,8 @@ pub struct FakeServer {
 
 #[derive(Default)]
 struct Overrides {
-    // praefiks -> (body, status)
-    svar: Vec<(String, Value)>,
+    // prefix -> (body, status)
+    replies: Vec<(String, Value)>,
     status: HashMap<String, u16>,
 }
 
@@ -71,7 +71,7 @@ impl FakeServer {
         let overrides_bg = Arc::clone(&overrides);
         let stop_bg = Arc::clone(&stop);
 
-        // Non-blocking accept-loop, saa vi kan stoppe rent i Drop.
+        // Non-blocking accept loop, so we can stop cleanly in Drop.
         listener
             .set_nonblocking(true)
             .expect("set_nonblocking");
@@ -94,24 +94,24 @@ impl FakeServer {
         }
     }
 
-    /// Saet et fast svar for et sti-praefiks.
+    /// Set a fixed reply for a path prefix.
     pub fn set_reply(&self, prefix: &str, body: Value) {
         let mut o = self.overrides.lock().unwrap();
-        o.svar.push((prefix.to_string(), body));
+        o.replies.push((prefix.to_string(), body));
     }
 
-    /// Saet en statuskode for et sti-praefiks.
+    /// Set a status code for a path prefix.
     pub fn set_status(&self, prefix: &str, code: u16) {
         let mut o = self.overrides.lock().unwrap();
         o.status.insert(prefix.to_string(), code);
     }
 
-    /// Alle optagne kald (i modtaget raekkefoelge).
+    /// All recorded calls (in the order received).
     pub fn all_calls(&self) -> Vec<Captured> {
         self.calls.lock().unwrap().clone()
     }
 
-    /// Alle kald hvis sti starter med praefiks (og matcher metode, hvis givet).
+    /// All calls whose path starts with prefix (and matches method, if given).
     pub fn calls_to(&self, prefix: &str, method: &str) -> Vec<Captured> {
         self.calls
             .lock()
@@ -122,8 +122,8 @@ impl FakeServer {
             .collect()
     }
 
-    /// Alt: stier, headere og raa kroppe, som een streng - til en grov
-    /// "laek secreten"-scan.
+    /// Everything: paths, headers and raw bodies, as one string - for a coarse
+    /// "leak the secret" scan.
     pub fn everything_we_received(&self) -> String {
         let mut s = String::new();
         for c in self.calls.lock().unwrap().iter() {
@@ -141,9 +141,9 @@ impl FakeServer {
         s
     }
 
-    /// Vent op til `d` paa at `cond` bliver sand. Bruges til en baggrunds-
-    /// bivirkning som `flush()` ikke daekker (fx en selv-toemning inde i et
-    /// andet baggrundskald).
+    /// Wait up to `d` for `cond` to become true. Used for a background side
+    /// effect that `flush()` does not cover (e.g. a self-drain inside another
+    /// background call).
     pub fn wait_for<F: Fn() -> bool>(&self, cond: F, d: Duration) -> bool {
         let deadline = Instant::now() + d;
         while Instant::now() < deadline {
@@ -159,12 +159,12 @@ impl FakeServer {
 impl Drop for FakeServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        // Poke accept-loopen ud af sin dvale ved at forbinde een gang.
+        // Poke the accept loop out of its sleep by connecting once.
         let _ = TcpStream::connect(&self.listener_addr);
     }
 }
 
-/// En iterator-agtig accept-loop der respekterer stop-flaget.
+/// An iterator-like accept loop that respects the stop flag.
 fn accept_loop<'a>(
     listener: &'a TcpListener,
     stop: &'a Arc<AtomicBool>,
@@ -233,11 +233,11 @@ fn handle_conn(
     let _ = stream.flush();
 }
 
-/// Laes en HTTP-request: statuslinje, headere og krop (via content-length).
+/// Read an HTTP request: status line, headers and body (via content-length).
 fn read_request(stream: &mut TcpStream) -> Option<(String, String, HashMap<String, String>, String)> {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
-    // Laes indtil vi har headerne ("\r\n\r\n").
+    // Read until we have the headers ("\r\n\r\n").
     let header_end;
     loop {
         match stream.read(&mut tmp) {
@@ -276,7 +276,8 @@ fn read_request(stream: &mut TcpStream) -> Option<(String, String, HashMap<Strin
         }
     }
 
-    // Body: alt efter header_end, plus laes videre til content-length er naaet.
+    // Body: everything after header_end, plus keep reading until content-length
+    // is reached.
     let mut body = buf[header_end..].to_vec();
     while body.len() < content_length {
         match stream.read(&mut tmp) {
@@ -297,10 +298,10 @@ fn reply_for(
 ) -> (Value, u16) {
     {
         let o = overrides.lock().unwrap();
-        for (prefix, krop) in &o.svar {
+        for (prefix, reply) in &o.replies {
             if path.starts_with(prefix.as_str()) {
                 let code = o.status.get(prefix).copied().unwrap_or(200);
-                return (krop.clone(), code);
+                return (reply.clone(), code);
             }
         }
     }
@@ -351,9 +352,9 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 // ------------------------------------------------------------------ black hole
 
-/// Lytter, men svarer aldrig. Beviser at timeouten holder. En lukket port
-/// giver "connection refused" med det samme og tester dermed ikke timeouten -
-/// kun fejlhaandteringen. Her accepterer vi aldrig forbindelsen.
+/// Listens, but never answers. Proves the timeout holds. A closed port gives
+/// "connection refused" immediately and therefore does not test the timeout -
+/// only the error handling. Here we never accept the connection.
 pub struct BlackHole {
     pub url: String,
     _listener: TcpListener,
@@ -361,9 +362,9 @@ pub struct BlackHole {
 
 impl BlackHole {
     pub fn start() -> BlackHole {
-        // backlog implicit; vi accepterer aldrig, saa opkoblinger haenger i
-        // OS-koeen praecis som en overbelastet server. Vi holder listeneren i
-        // live men kalder aldrig accept().
+        // backlog implicit; we never accept, so connections hang in the OS
+        // queue exactly like an overloaded server. We keep the listener alive
+        // but never call accept().
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind black hole");
         let addr = listener.local_addr().unwrap();
         BlackHole {
@@ -373,16 +374,16 @@ impl BlackHole {
     }
 }
 
-/// En URL til en port ingen lytter paa: oejeblikkelig connection refused.
+/// A URL to a port nobody listens on: immediate connection refused.
 pub fn closed_port() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind closed port");
     let addr = listener.local_addr().unwrap();
-    drop(listener); // luk med det samme, saa intet lytter
+    drop(listener); // close immediately, so nothing listens
     format!("http://127.0.0.1:{}", addr.port())
 }
 
-/// En frisk spool-sti i en per-test temp-mappe. Ryddes ikke aktivt op (OS'et
-/// rydder temp), men navnet er unikt pr. kald.
+/// A fresh spool path in a per-test temp directory. Not actively cleaned up
+/// (the OS clears temp), but the name is unique per call.
 pub fn temp_spool(tag: &str) -> String {
     let mut dir = std::env::temp_dir();
     let nanos = std::time::SystemTime::now()
@@ -396,7 +397,7 @@ pub fn temp_spool(tag: &str) -> String {
     dir.to_string_lossy().into_owned()
 }
 
-/// Laes en JSONL-fil tilbage til poster. Manglende fil = ingen poster.
+/// Read a JSONL file back into records. Missing file = no records.
 pub fn lines(path: &str) -> Vec<Vec<(String, Value)>> {
     let content = match std::fs::read_to_string(path) {
         Ok(c) => c,
@@ -409,13 +410,13 @@ pub fn lines(path: &str) -> Vec<Vec<(String, Value)>> {
         }
         match json::read(line.trim()) {
             Ok(Value::Object(pairs)) => out.push(pairs),
-            other => panic!("daarlig spool-linje {:?}: {:?}", line, other),
+            other => panic!("bad spool line {:?}: {:?}", line, other),
         }
     }
     out
 }
 
-/// Slaa en noegle op i et par-sat objekt.
+/// Look up a key in a pair-based object.
 pub fn field<'a>(pairs: &'a [(String, Value)], key: &str) -> Option<&'a Value> {
     pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v)
 }

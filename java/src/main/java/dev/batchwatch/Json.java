@@ -6,36 +6,37 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * En lillebitte JSON-skriver og -laeser.
+ * A tiny JSON writer and reader.
  *
- * Klienten skal koere paa den noegne JDK - ingen Jackson, ingen Gson, intet
- * fra Maven Central. {@code java.net.http} er indbygget, men et JSON-bibliotek
- * er det ikke, saa vi ruller den smule vi har brug for selv: skriv en
- * {@code Map}/{@code List}/streng/tal/bool/null, og laes serverens svar og
- * spool-linjer tilbage.
+ * The client must run on the bare JDK - no Jackson, no Gson, nothing from
+ * Maven Central. {@code java.net.http} is built in, but a JSON library is not,
+ * so we roll the little we need ourselves: write a
+ * {@code Map}/{@code List}/string/number/bool/null, and read the server's
+ * responses and spool lines back.
  *
- * <p>Skriveren efterligner de andre klienter byte for byte hvor det betyder
- * noget: skraastreger escapes IKKE (saa {@code endpoint}-stier forbliver
- * laesbare og formatet matcher Python/Ruby/PHP), og {@code null} bliver til
- * {@code null} - aldrig udeladt, aldrig lavet om til 0. Objekt-noeglernes
- * raekkefoelge bevares med en {@link LinkedHashMap}.
+ * <p>The writer mirrors the other clients byte for byte where it matters:
+ * slashes are NOT escaped (so {@code endpoint} paths stay readable and the
+ * format matches Python/Ruby/PHP), and {@code null} becomes {@code null} -
+ * never omitted, never turned into 0. Object key order is preserved with a
+ * {@link LinkedHashMap}.
  *
- * <p>Laeseren er bevidst lempelig: den forstaar praecis det de fem endpoints
- * og spoolformatet kan finde paa at sende, og kaster en {@link RuntimeException}
- * paa noget den ikke forstaar - som en halvskreven spool-linje efter et
- * nedbrud, hvor den kaldende kode saa springer linjen over.
+ * <p>The reader is deliberately lenient: it understands exactly what the five
+ * endpoints and the spool format can send, and throws a
+ * {@link RuntimeException} on anything it does not understand - such as a
+ * half-written spool line after a crash, where the calling code then skips the
+ * line.
  */
 public final class Json {
 
     private Json() {
     }
 
-    // ----------------------------------------------------------------- skriv
+    // ----------------------------------------------------------------- write
 
     /**
-     * Skriv en vaerdi som JSON. Understoetter Map, List, String, tal (Integer,
-     * Long, Double...), Boolean og null - praecis det klientens kroppe bygges
-     * af. Skraastreger escapes ikke, jf. de andre klienter.
+     * Write a value as JSON. Supports Map, List, String, numbers (Integer,
+     * Long, Double...), Boolean and null - exactly what the client's bodies are
+     * built from. Slashes are not escaped, as in the other clients.
      */
     public static String write(Object v) {
         StringBuilder sb = new StringBuilder();
@@ -55,8 +56,8 @@ public final class Json {
         } else if (v instanceof Boolean b) {
             sb.append(b ? "true" : "false");
         } else if (v instanceof Double || v instanceof Float) {
-            // Heltal-agtige doubles skrives uden decimaler, saa 5.0 ikke laekker
-            // som "5.0" hvor de andre klienter skriver "5". Ellers rimeligt.
+            // Integer-like doubles are written without decimals, so 5.0 does not
+            // leak as "5.0" where the other clients write "5". Otherwise plain.
             double d = ((Number) v).doubleValue();
             if (d == Math.rint(d) && !Double.isInfinite(d)) {
                 sb.append(Long.toString((long) d));
@@ -64,23 +65,23 @@ public final class Json {
                 sb.append(Double.toString(d));
             }
         } else if (v instanceof Number n) {
-            // Integer, Long, Short, Byte, BigInteger: heltal uden decimaler.
+            // Integer, Long, Short, Byte, BigInteger: integers without decimals.
             sb.append(n.toString());
         } else {
-            // Ingen anden type findes i klientens kroppe. Sker det alligevel,
-            // saa som en streng - hellere det end at kaste midt i en afsendelse.
+            // No other type exists in the client's bodies. If it happens anyway,
+            // then as a string - better that than throwing mid-submission.
             writeString(sb, v.toString());
         }
     }
 
     private static void writeObject(StringBuilder sb, Map<?, ?> m) {
         sb.append('{');
-        boolean foerste = true;
+        boolean first = true;
         for (Map.Entry<?, ?> e : m.entrySet()) {
-            if (!foerste) {
+            if (!first) {
                 sb.append(',');
             }
-            foerste = false;
+            first = false;
             writeString(sb, String.valueOf(e.getKey()));
             sb.append(':');
             writeValue(sb, e.getValue());
@@ -90,12 +91,12 @@ public final class Json {
 
     private static void writeArray(StringBuilder sb, List<?> l) {
         sb.append('[');
-        boolean foerste = true;
+        boolean first = true;
         for (Object v : l) {
-            if (!foerste) {
+            if (!first) {
                 sb.append(',');
             }
-            foerste = false;
+            first = false;
             writeValue(sb, v);
         }
         sb.append(']');
@@ -114,9 +115,9 @@ public final class Json {
                 case '\b' -> sb.append("\\b");
                 case '\f' -> sb.append("\\f");
                 default -> {
-                    // Skraastreg escapes IKKE - matcher JSON_UNESCAPED_SLASHES
-                    // i PHP og Ruby/Python's json.dumps. Kun de rigtige
-                    // kontroltegn skal escapes.
+                    // Slash is NOT escaped - matches JSON_UNESCAPED_SLASHES in
+                    // PHP and Ruby/Python's json.dumps. Only the real control
+                    // characters need escaping.
                     if (c < 0x20) {
                         sb.append(String.format("\\u%04x", (int) c));
                     } else {
@@ -128,36 +129,34 @@ public final class Json {
         sb.append('"');
     }
 
-    // ------------------------------------------------------------------ laes
+    // ------------------------------------------------------------------ read
 
     /**
-     * Laes en JSON-tekst. Returnerer en Map, List, String, Long, Double,
-     * Boolean eller null. Kaster ved ugyldig JSON - den kaldende kode
-     * bestemmer hvad det betyder (svaret ignoreres, spool-linjen springes
-     * over).
+     * Read a JSON text. Returns a Map, List, String, Long, Double, Boolean or
+     * null. Throws on invalid JSON - the calling code decides what that means
+     * (the response is ignored, the spool line is skipped).
      */
-    public static Object read(String tekst) {
-        Parser p = new Parser(tekst);
-        p.spisWhitespace();
+    public static Object read(String text) {
+        Parser p = new Parser(text);
+        p.skipWhitespace();
         Object v = p.parseValue();
-        p.spisWhitespace();
-        if (!p.slut()) {
-            throw new RuntimeException("efterfoelgende skrald i JSON");
+        p.skipWhitespace();
+        if (!p.atEnd()) {
+            throw new RuntimeException("trailing garbage in JSON");
         }
         return v;
     }
 
     /**
-     * Laes og forvent et objekt. Returnerer null hvis teksten er tom eller
-     * ikke er et objekt - bekvemt for svar-parsing hvor kun objekter betyder
-     * noget.
+     * Read and expect an object. Returns null if the text is empty or is not an
+     * object - convenient for response parsing where only objects matter.
      */
     @SuppressWarnings("unchecked")
-    public static Map<String, Object> readObject(String tekst) {
-        if (tekst == null || tekst.strip().isEmpty()) {
+    public static Map<String, Object> readObject(String text) {
+        if (text == null || text.strip().isEmpty()) {
             return null;
         }
-        Object v = read(tekst);
+        Object v = read(text);
         return (v instanceof Map<?, ?>) ? (Map<String, Object>) v : null;
     }
 
@@ -169,11 +168,11 @@ public final class Json {
             this.s = s;
         }
 
-        boolean slut() {
+        boolean atEnd() {
             return i >= s.length();
         }
 
-        void spisWhitespace() {
+        void skipWhitespace() {
             while (i < s.length()) {
                 char c = s.charAt(i);
                 if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
@@ -185,9 +184,9 @@ public final class Json {
         }
 
         Object parseValue() {
-            spisWhitespace();
-            if (slut()) {
-                throw new RuntimeException("uventet slut paa JSON");
+            skipWhitespace();
+            if (atEnd()) {
+                throw new RuntimeException("unexpected end of JSON");
             }
             char c = s.charAt(i);
             return switch (c) {
@@ -201,70 +200,70 @@ public final class Json {
         }
 
         private Map<String, Object> parseObject() {
-            Map<String, Object> ud = new LinkedHashMap<>();
+            Map<String, Object> out = new LinkedHashMap<>();
             i++; // '{'
-            spisWhitespace();
-            if (!slut() && s.charAt(i) == '}') {
+            skipWhitespace();
+            if (!atEnd() && s.charAt(i) == '}') {
                 i++;
-                return ud;
+                return out;
             }
             while (true) {
-                spisWhitespace();
-                if (slut() || s.charAt(i) != '"') {
-                    throw new RuntimeException("forventede en noegle-streng");
+                skipWhitespace();
+                if (atEnd() || s.charAt(i) != '"') {
+                    throw new RuntimeException("expected a key string");
                 }
-                String noegle = parseString();
-                spisWhitespace();
-                if (slut() || s.charAt(i) != ':') {
-                    throw new RuntimeException("forventede ':' i objekt");
+                String key = parseString();
+                skipWhitespace();
+                if (atEnd() || s.charAt(i) != ':') {
+                    throw new RuntimeException("expected ':' in object");
                 }
                 i++; // ':'
-                Object vaerdi = parseValue();
-                ud.put(noegle, vaerdi);
-                spisWhitespace();
-                if (slut()) {
-                    throw new RuntimeException("uafsluttet objekt");
+                Object value = parseValue();
+                out.put(key, value);
+                skipWhitespace();
+                if (atEnd()) {
+                    throw new RuntimeException("unterminated object");
                 }
                 char n = s.charAt(i++);
                 if (n == '}') {
                     break;
                 }
                 if (n != ',') {
-                    throw new RuntimeException("forventede ',' eller '}'");
+                    throw new RuntimeException("expected ',' or '}'");
                 }
             }
-            return ud;
+            return out;
         }
 
         private List<Object> parseArray() {
-            List<Object> ud = new ArrayList<>();
+            List<Object> out = new ArrayList<>();
             i++; // '['
-            spisWhitespace();
-            if (!slut() && s.charAt(i) == ']') {
+            skipWhitespace();
+            if (!atEnd() && s.charAt(i) == ']') {
                 i++;
-                return ud;
+                return out;
             }
             while (true) {
-                Object vaerdi = parseValue();
-                ud.add(vaerdi);
-                spisWhitespace();
-                if (slut()) {
-                    throw new RuntimeException("uafsluttet array");
+                Object value = parseValue();
+                out.add(value);
+                skipWhitespace();
+                if (atEnd()) {
+                    throw new RuntimeException("unterminated array");
                 }
                 char n = s.charAt(i++);
                 if (n == ']') {
                     break;
                 }
                 if (n != ',') {
-                    throw new RuntimeException("forventede ',' eller ']'");
+                    throw new RuntimeException("expected ',' or ']'");
                 }
             }
-            return ud;
+            return out;
         }
 
         private String parseString() {
             StringBuilder sb = new StringBuilder();
-            i++; // aabnende '"'
+            i++; // opening '"'
             while (i < s.length()) {
                 char c = s.charAt(i++);
                 if (c == '"') {
@@ -272,7 +271,7 @@ public final class Json {
                 }
                 if (c == '\\') {
                     if (i >= s.length()) {
-                        throw new RuntimeException("uafsluttet escape");
+                        throw new RuntimeException("unterminated escape");
                     }
                     char e = s.charAt(i++);
                     switch (e) {
@@ -286,19 +285,19 @@ public final class Json {
                         case 'f' -> sb.append('\f');
                         case 'u' -> {
                             if (i + 4 > s.length()) {
-                                throw new RuntimeException("kort \\u-escape");
+                                throw new RuntimeException("short \\u escape");
                             }
                             String hex = s.substring(i, i + 4);
                             i += 4;
                             sb.append((char) Integer.parseInt(hex, 16));
                         }
-                        default -> throw new RuntimeException("ukendt escape \\" + e);
+                        default -> throw new RuntimeException("unknown escape \\" + e);
                     }
                 } else {
                     sb.append(c);
                 }
             }
-            throw new RuntimeException("uafsluttet streng");
+            throw new RuntimeException("unterminated string");
         }
 
         private Boolean parseBool() {
@@ -310,7 +309,7 @@ public final class Json {
                 i += 5;
                 return Boolean.FALSE;
             }
-            throw new RuntimeException("ugyldig bool");
+            throw new RuntimeException("invalid bool");
         }
 
         private Object parseNull() {
@@ -318,31 +317,31 @@ public final class Json {
                 i += 4;
                 return null;
             }
-            throw new RuntimeException("ugyldig null");
+            throw new RuntimeException("invalid null");
         }
 
         private Object parseNumber() {
             int start = i;
-            boolean flyd = false;
+            boolean isFloat = false;
             while (i < s.length()) {
                 char c = s.charAt(i);
                 if (c == '-' || c == '+' || (c >= '0' && c <= '9')) {
                     i++;
                 } else if (c == '.' || c == 'e' || c == 'E') {
-                    flyd = true;
+                    isFloat = true;
                     i++;
                 } else {
                     break;
                 }
             }
-            String tal = s.substring(start, i);
-            if (tal.isEmpty()) {
-                throw new RuntimeException("forventede et tal");
+            String number = s.substring(start, i);
+            if (number.isEmpty()) {
+                throw new RuntimeException("expected a number");
             }
-            if (flyd) {
-                return Double.parseDouble(tal);
+            if (isFloat) {
+                return Double.parseDouble(number);
             }
-            return Long.parseLong(tal);
+            return Long.parseLong(number);
         }
     }
 }

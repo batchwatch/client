@@ -1,28 +1,27 @@
 //! # batchwatch
 //!
-//! Rust-klienten for [batchwatch](https://batchwatch.dev). Kun
-//! standardbiblioteket - ingen crates, hverken til HTTP eller JSON. HTTP er
-//! rullet i haanden over [`std::net::TcpStream`] (se [`http`]) og JSON i
-//! [`json`], praecis som Go- og Java-klienterne holder sig til deres
-//! standardbiblioteker.
+//! The Rust client for [batchwatch](https://batchwatch.dev). Standard library
+//! only - no crates, neither for HTTP nor JSON. HTTP is hand-rolled over
+//! [`std::net::TcpStream`] (see [`http`]) and JSON in [`json`], exactly the way
+//! the Go and Java clients stick to their standard libraries.
 //!
-//! To regler former hele klienten:
+//! Two rules shape the whole client:
 //!
-//! - **Den fejler aldrig opad.** Er batchwatch nede, langsom eller i stykker,
-//!   maa kalderens batch-job ikke maerke det. Hver afsendelse sker paa en
-//!   baggrundstraad med korte timeouts, og hver fejl bliver slugt. Det eneste
-//!   synkrone kald er [`Batchwatch::should_batch`], og det giver kalderens egen
-//!   default tilbage naar det ikke kan svare.
-//! - **Den sender aldrig indhold.** Kroppen bygges fra en fast tilladelsesliste
-//!   paa tolv felter (se [`fields::ALLOWED_FIELDS`] og [`fields::rens`]); der er
-//!   intet felt at putte fritekst i.
+//! - **It never fails upward.** If batchwatch is down, slow or broken, the
+//!   caller's batch job must not notice. Every submission runs on a background
+//!   thread with short timeouts, and every error is swallowed. The only
+//!   synchronous call is [`Batchwatch::should_batch`], and it returns the
+//!   caller's own default when it cannot answer.
+//! - **It never sends content.** The body is built from a fixed allowlist of
+//!   twelve fields (see [`fields::ALLOWED_FIELDS`] and [`fields::strip`]); there
+//!   is no field to put free text in.
 //!
 //! ```no_run
 //! use batchwatch::{Batchwatch, Options, TrackOpts, DoneOpts, Advice};
 //!
 //! let bw = Batchwatch::new(Options::default().token("tk_..."));
 //! if bw.should_batch("gpt-5.6-sol", Advice::default().max_wait("15m")) {
-//!     // koe det
+//!     // queue it
 //! }
 //! let t = bw.track("gpt-5.6-sol", TrackOpts::default().input_tokens(9720));
 //! t.done(DoneOpts::default().output_tokens(4519));
@@ -41,34 +40,33 @@ pub use spool::{Record, Spool};
 
 use std::sync::{Arc, Mutex, Once};
 
-/// Klientens version, sendt i user-agent (`batchwatch-rust/<version>`).
+/// The client's version, sent in the user-agent (`batchwatch-rust/<version>`).
 pub const VERSION: &str = fields::VERSION;
 
-/// Genvej der bruger en delt standard-klient, til at komme hurtigt i gang.
+/// Shortcut that uses a shared default client, to get started quickly.
 ///
-/// Mirror af Python's/Go's fri `track`. Bruger en proces-global klient med
-/// alle defaults (`$BATCHWATCH_TOKEN` hvis sat).
+/// Mirror of Python's/Go's free `track`. Uses a process-global client with all
+/// defaults (`$BATCHWATCH_TOKEN` if set).
 ///
-/// `OnceLock` er foerst stabil i Rust 1.70; klienten skal koere paa 1.63, saa
-/// vi bruger `Once` + en statisk `Mutex<Option<...>>`, som er stabilt siden
-/// 1.0.
+/// `OnceLock` is only stable from Rust 1.70; the client must run on 1.63, so we
+/// use `Once` + a static `Mutex<Option<...>>`, which has been stable since 1.0.
 pub fn track(model: &str, opts: TrackOpts) -> Tracking {
     static INIT: Once = Once::new();
-    // En raa statisk holder. Kun roert bag `INIT`/`Mutex`, saa den er sikker.
+    // A raw static holder. Only touched behind `INIT`/`Mutex`, so it is safe.
     static mut SHARED: Option<Mutex<Arc<Batchwatch>>> = None;
     INIT.call_once(|| {
-        // SAFETY: `call_once` koerer denne blok praecis een gang og haender-off
-        // foer nogen laeser `SHARED` nedenfor (samme `INIT`-hegn).
+        // SAFETY: `call_once` runs this block exactly once and hands off before
+        // anyone reads `SHARED` below (same `INIT` fence).
         unsafe {
             SHARED = Some(Mutex::new(Batchwatch::new(Options::default())));
         }
     });
-    // SAFETY: `SHARED` er sat af `call_once` ovenfor og aendres aldrig igen;
-    // herfra er den kun laest og indre-mutabiliteten ligger i `Mutex`.
+    // SAFETY: `SHARED` is set by `call_once` above and never changes again;
+    // from here it is only read and the interior mutability lives in `Mutex`.
     let cell = unsafe {
         SHARED
             .as_ref()
-            .expect("SHARED er initialiseret af call_once")
+            .expect("SHARED is initialized by call_once")
     };
     let bw = cell.lock().unwrap_or_else(|e| e.into_inner()).clone();
     bw.track(model, opts)

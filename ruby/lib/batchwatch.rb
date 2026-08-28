@@ -1,13 +1,13 @@
 # frozen_string_literal: true
 
-# batchwatch - Ruby-klient for batchwatch.dev.
+# batchwatch - Ruby client for batchwatch.dev.
 #
-# Crowdsourcet maaling af koetid paa LLM batch-API'er. Batch-endpoints koster
-# 50 % af de synkrone, men "faerdig inden for 24 timer" er umuligt at planlaegge
-# efter. batchwatch maaler hvad koeen faktisk goer og svarer paa eet spoergsmaal:
-# *skal jeg bruge batch til dette job?*
+# Crowdsourced measurement of queue time on LLM batch APIs. Batch endpoints
+# cost 50% of the synchronous ones, but "completes within 24 hours" is
+# impossible to plan around. batchwatch measures what the queue actually does
+# and answers one question: *should I use batch for this job?*
 #
-# Kun standardbiblioteket. Ingen afhaengigheder, og ingen planlagt.
+# Standard library only. No dependencies, and none planned.
 #
 #     require "batchwatch"
 #

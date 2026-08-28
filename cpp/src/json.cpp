@@ -1,7 +1,7 @@
-// Implementering af den lille JSON-skriver og -laeser. Se json.hpp for hvorfor
-// den findes (nul eksterne libs) og hvilke krav den efterlever (byte-parity
-// med de andre klienter: bevaret noeglerraekkefoelge, `null` skrevet
-// eksplicit, skraastreger ikke escapet).
+// Implementation of the small JSON writer and reader. See json.hpp for why it
+// exists (zero external libs) and which requirements it meets (byte-parity with
+// the other clients: preserved key order, `null` written explicitly, slashes not
+// escaped).
 #include "batchwatch/json.hpp"
 
 #include <cmath>
@@ -96,7 +96,7 @@ Value make_object(std::vector<std::pair<const char*, Value>> pairs) {
     return Value::object(std::move(out));
 }
 
-// -------------------------------------------------------------------- skriv
+// -------------------------------------------------------------------- write
 
 static void write_string(std::string& out, const std::string& s) {
     out.push_back('"');
@@ -110,9 +110,9 @@ static void write_string(std::string& out, const std::string& s) {
             case '\b': out += "\\b"; break;
             case '\f': out += "\\f"; break;
             default:
-                // Skraastreg escapes IKKE - matcher json.dumps /
-                // JSON_UNESCAPED_SLASHES i de andre klienter. Kun de rigtige
-                // kontroltegn escapes.
+                // Slashes are NOT escaped - matches json.dumps /
+                // JSON_UNESCAPED_SLASHES in the other clients. Only the real
+                // control characters are escaped.
                 if (c < 0x20) {
                     char buf[8];
                     std::snprintf(buf, sizeof(buf), "\\u%04x", c);
@@ -126,10 +126,10 @@ static void write_string(std::string& out, const std::string& s) {
 }
 
 static void write_float(std::string& out, double f) {
-    // Heltal-agtige floats skrives uden decimaler, saa 5.0 ikke laekker som
-    // "5.0" hvor de andre klienter skriver "5". Kun serverens svar giver
-    // Floats; klienten sender dem aldrig, saa dette er kun for en teoretisk
-    // gen-serialisering af et svar.
+    // Integer-like floats are written without decimals, so 5.0 does not leak as
+    // "5.0" where the other clients write "5". Only the server's replies produce
+    // Floats; the client never sends them, so this is only for a theoretical
+    // re-serialization of a reply.
     if (std::isfinite(f) && f == std::trunc(f)) {
         out += std::to_string(static_cast<std::int64_t>(f));
     } else {
@@ -192,7 +192,7 @@ std::string write(const Value& v) {
     return out;
 }
 
-// -------------------------------------------------------------------- laes
+// -------------------------------------------------------------------- read
 
 namespace {
 
@@ -245,7 +245,7 @@ private:
         }
         for (;;) {
             skip_ws();
-            if (at_end() || s_[i_] != '"') return false;  // forventede noegle
+            if (at_end() || s_[i_] != '"') return false;  // expected a key
             std::string key;
             if (!parse_string(key)) return false;
             skip_ws();
@@ -289,7 +289,7 @@ private:
 
     bool parse_string(std::string& out) {
         out.clear();
-        ++i_;  // aabnende '"'
+        ++i_;  // opening '"'
         while (i_ < s_.size()) {
             char c = s_[i_++];
             if (c == '"') return true;
@@ -317,18 +317,19 @@ private:
                             else return false;
                         }
                         i_ += 4;
-                        // Kun BMP; UTF-8-encode det. Til klientens formaal er
-                        // serverens svar altid ASCII-agtige, saa dette er nok.
+                        // BMP only; UTF-8-encode it. For the client's purposes
+                        // the server's replies are always ASCII-like, so this is
+                        // enough.
                         append_utf8(out, code);
                         break;
                     }
-                    default: return false;  // ukendt escape
+                    default: return false;  // unknown escape
                 }
             } else {
                 out.push_back(c);
             }
         }
-        return false;  // uafsluttet streng
+        return false;  // unterminated string
     }
 
     static void append_utf8(std::string& out, unsigned code) {
@@ -409,7 +410,7 @@ Value read(const std::string& text, bool& ok) {
     }
     p.skip_ws();
     if (!p.at_end()) {
-        ok = false;  // efterfoelgende skrald
+        ok = false;  // trailing junk
         return Value::null();
     }
     ok = true;
@@ -417,7 +418,7 @@ Value read(const std::string& text, bool& ok) {
 }
 
 Value read_object(const std::string& text) {
-    // Tom eller kun-whitespace -> null.
+    // Empty or whitespace-only -> null.
     bool only_ws = true;
     for (char c : text) {
         if (c != ' ' && c != '\t' && c != '\n' && c != '\r') { only_ws = false; break; }

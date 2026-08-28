@@ -1,33 +1,34 @@
 # frozen_string_literal: true
 
-# Spoolen: maalinger gaar ikke tabt fordi netvaerket var nede.
+# The spool: measurements are not lost because the network was down.
 #
-# Det er praecis naar det halter at maalingen er interessant, saa det er ogsaa
-# praecis der en klient uden spool taber det man ville have vidst.
+# It is exactly when things are struggling that the measurement is interesting,
+# so that is also exactly where a client without a spool loses what you would
+# have wanted to know.
 require_relative "test_helper"
 
 class TestSpool < Minitest::Test
-  include ReneOmgivelser
+  include CleanEnv
 
-  def linjer(sti)
-    return [] unless File.exist?(sti)
+  def lines(path)
+    return [] unless File.exist?(path)
 
-    File.readlines(sti).reject { |l| l.strip.empty? }.map { |l| JSON.parse(l) }
+    File.readlines(path).reject { |l| l.strip.empty? }.map { |l| JSON.parse(l) }
   end
 
-  def test_maalingen_lander_paa_disken_naar_serveren_er_nede
+  def test_the_measurement_lands_on_disk_when_the_server_is_down
     Dir.mktmpdir("bw-test") do |dir|
-      sti = File.join(dir, "spool.jsonl")
-      bw = Batchwatch::Client.new(base_url: lukket_port, token: "tk_test",
-                                  timeout: 0.5, spool: sti)
+      path = File.join(dir, "spool.jsonl")
+      bw = Batchwatch::Client.new(base_url: closed_port, token: "tk_test",
+                                  timeout: 0.5, spool: path)
       bw.track("gpt-5.6-sol", input_tokens: 9720) { |t| t.done(output_tokens: 4519) }
       assert bw.flush(timeout: 5.0)
 
-      poster = linjer(sti)
-      assert_equal 1, poster.length
-      p = poster[0]
-      # Hele maalingen skal vaere der - ellers kan /v1/calls/complete ikke tage
-      # imod den senere.
+      records = lines(path)
+      assert_equal 1, records.length
+      p = records[0]
+      # The whole measurement must be there - otherwise /v1/calls/complete
+      # cannot accept it later.
       assert_equal "gpt-5.6-sol", p["model"]
       assert_equal "openai", p["provider"]
       assert_equal "batch", p["mode"]
@@ -39,161 +40,161 @@ class TestSpool < Minitest::Test
     end
   end
 
-  def test_det_spoolede_bliver_sendt_senere
+  def test_the_spooled_records_are_sent_later
     Dir.mktmpdir("bw-test") do |dir|
-      sti = File.join(dir, "spool.jsonl")
+      path = File.join(dir, "spool.jsonl")
 
-      nede = Batchwatch::Client.new(base_url: lukket_port, token: "tk_test",
-                                    timeout: 0.5, spool: sti)
+      down = Batchwatch::Client.new(base_url: closed_port, token: "tk_test",
+                                    timeout: 0.5, spool: path)
       3.times do
-        nede.track("gpt-5.6-sol", input_tokens: 100) { |t| t.done(output_tokens: 40) }
+        down.track("gpt-5.6-sol", input_tokens: 100) { |t| t.done(output_tokens: 40) }
       end
-      assert nede.flush(timeout: 5.0)
-      assert_equal 3, linjer(sti).length
+      assert down.flush(timeout: 5.0)
+      assert_equal 3, lines(path).length
 
-      server = FalskServer.new
+      server = FakeServer.new
       begin
-        oppe = Batchwatch::Client.new(base_url: server.url, token: "tk_test",
-                                      timeout: 2.0, spool: sti)
-        assert_equal 3, oppe.flush_spool
+        up = Batchwatch::Client.new(base_url: server.url, token: "tk_test",
+                                    timeout: 2.0, spool: path)
+        assert_equal 3, up.flush_spool
 
-        kald = server.kald_til("/v1/calls/complete", "POST")
-        assert_equal 1, kald.length
-        assert_kind_of Array, kald[0][:body]
-        assert_equal 3, kald[0][:body].length
-        assert_equal "Bearer tk_test", kald[0][:headers]["authorization"]
-        # Filen - og pending-filen - skal vaere vaek bagefter.
-        refute File.exist?(sti)
-        refute File.exist?("#{sti}.pending")
+        calls = server.calls_to("/v1/calls/complete", "POST")
+        assert_equal 1, calls.length
+        assert_kind_of Array, calls[0][:body]
+        assert_equal 3, calls[0][:body].length
+        assert_equal "Bearer tk_test", calls[0][:headers]["authorization"]
+        # The file - and the pending file - must be gone afterwards.
+        refute File.exist?(path)
+        refute File.exist?("#{path}.pending")
       ensure
-        server.luk
+        server.close
       end
     end
   end
 
-  def test_fejlet_afsendelse_taber_ikke_noget
-    # Kan vi stadig ikke naa frem, skal posterne blive liggende.
+  def test_a_failed_send_loses_nothing
+    # If we still cannot reach the server, the records must stay put.
     Dir.mktmpdir("bw-test") do |dir|
-      sti = File.join(dir, "spool.jsonl")
-      s = Batchwatch::Spool.new(sti)
+      path = File.join(dir, "spool.jsonl")
+      s = Batchwatch::Spool.new(path)
       s.append("model" => "m", "input_tokens" => 1)
       s.append("model" => "m", "input_tokens" => 2)
 
-      bw = Batchwatch::Client.new(base_url: lukket_port, token: "tk_test",
-                                  timeout: 0.5, spool: sti)
+      bw = Batchwatch::Client.new(base_url: closed_port, token: "tk_test",
+                                  timeout: 0.5, spool: path)
       assert_equal 0, bw.flush_spool
-      assert_equal 2, linjer("#{sti}.pending").length
+      assert_equal 2, lines("#{path}.pending").length
 
-      # ... og naeste forsoeg tager dem med igen.
-      assert_equal 2, Batchwatch::Spool.new(sti).size
+      # ... and the next attempt takes them along again.
+      assert_equal 2, Batchwatch::Spool.new(path).size
     end
   end
 
-  def test_uden_token_spooles_der_ikke
-    # /v1/calls/complete kraever en noegle. En fil vi aldrig kan sende er ikke
-    # datasikring, det er en disklaek - saa lader vi den vaere.
+  def test_without_a_token_nothing_is_spooled
+    # /v1/calls/complete requires a key. A file we can never send is not data
+    # safety, it is a disk leak - so we leave it be.
     Dir.mktmpdir("bw-test") do |dir|
-      sti = File.join(dir, "spool.jsonl")
-      bw = Batchwatch::Client.new(base_url: lukket_port, timeout: 0.5, spool: sti)
+      path = File.join(dir, "spool.jsonl")
+      bw = Batchwatch::Client.new(base_url: closed_port, timeout: 0.5, spool: path)
       assert_nil bw.spool
       bw.track("gpt-5.6-sol", input_tokens: 10) { |t| t.done(output_tokens: 5) }
       assert bw.flush(timeout: 5.0)
-      refute File.exist?(sti)
+      refute File.exist?(path)
     end
   end
 
-  def test_spool_kan_slaas_fra
-    bw = Batchwatch::Client.new(base_url: lukket_port, token: "tk_test",
+  def test_the_spool_can_be_turned_off
+    bw = Batchwatch::Client.new(base_url: closed_port, token: "tk_test",
                                 timeout: 0.5, spool: nil)
     assert_nil bw.spool
     assert_equal 0, bw.flush_spool
   end
 
-  def test_spool_har_et_loft
-    # En uges nedbrud maa ikke fylde brugerens disk.
+  def test_the_spool_has_a_cap
+    # A week-long outage must not fill the user's disk.
     Dir.mktmpdir("bw-test") do |dir|
-      sti = File.join(dir, "spool.jsonl")
-      s = Batchwatch::Spool.new(sti, max_bytes: 100)
+      path = File.join(dir, "spool.jsonl")
+      s = Batchwatch::Spool.new(path, max_bytes: 100)
       assert_equal true, s.append("model" => "m" * 150)
-      assert_equal false, s.append("model" => "endnu en")
-      assert_equal 1, linjer(sti).length
+      assert_equal false, s.append("model" => "another one")
+      assert_equal 1, lines(path).length
     end
   end
 
-  def test_halv_linje_efter_nedbrud_koster_ikke_resten
+  def test_a_half_line_after_a_crash_does_not_cost_the_rest
     Dir.mktmpdir("bw-test") do |dir|
-      sti = File.join(dir, "spool.jsonl")
-      s = Batchwatch::Spool.new(sti)
+      path = File.join(dir, "spool.jsonl")
+      s = Batchwatch::Spool.new(path)
       s.append("model" => "a")
-      File.open(sti, "a") { |f| f.write('{"model": "b", "inp') } # nedbrud midt i en skrivning
+      File.open(path, "a") { |f| f.write('{"model": "b", "inp') } # crash mid-write
       s.append("model" => "c")
-      poster = s.take
-      assert_equal %w[a c], poster.map { |p| p["model"] }
+      records = s.take
+      assert_equal %w[a c], records.map { |p| p["model"] }
     end
   end
 
-  def test_toemmes_af_sig_selv_naar_netvaerket_kommer_tilbage
-    # Den bruger der aldrig kalder flush_spool skal ogsaa faa sine data afsted.
-    # Vi proever naar vi lige har haft et vellykket kald - saa VED vi at
-    # netvaerket er oppe.
+  def test_it_drains_itself_when_the_network_comes_back
+    # The user who never calls flush_spool must also get his data out. We try
+    # right after a successful call - because then we KNOW the network is up.
     Dir.mktmpdir("bw-test") do |dir|
-      sti = File.join(dir, "spool.jsonl")
-      s = Batchwatch::Spool.new(sti)
+      path = File.join(dir, "spool.jsonl")
+      s = Batchwatch::Spool.new(path)
       s.append("provider" => "openai", "model" => "gpt-5.6-sol", "mode" => "batch",
                "input_tokens" => 100, "output_tokens" => nil, "status" => "completed",
                "started_at" => "2026-08-25T10:00:00Z",
                "ended_at" => "2026-08-25T10:04:00Z")
 
-      server = FalskServer.new
+      server = FakeServer.new
       begin
         bw = Batchwatch::Client.new(base_url: server.url, token: "tk_test",
-                                    timeout: 2.0, spool: sti)
+                                    timeout: 2.0, spool: path)
         bw.track("gpt-5.6-sol", input_tokens: 10) { |t| t.done(output_tokens: 5) }
         assert bw.flush(timeout: 5.0)
 
-        refute_empty server.kald_til("/v1/calls/complete", "POST"),
-                     "spoolen blev ikke toemt af sig selv"
-        refute File.exist?(sti)
+        refute_empty server.calls_to("/v1/calls/complete", "POST"),
+                     "the spool did not drain itself"
+        refute File.exist?(path)
       ensure
-        server.luk
+        server.close
       end
     end
   end
 
-  def test_samtidige_afslutninger_taber_ikke_maalinger
-    # Regressionstest paa en fejl der var der.
+  def test_concurrent_completions_do_not_lose_measurements
+    # Regression test on a bug that was there.
     #
-    # Tre track()-afslutninger paa een gang gav to linjer i spoolen: hver
-    # baggrundstraad fandt enden af filen og skrev, og det er ikke atomart. Her
-    # koeres 40 samtidige - uden laasen i Spool falder testen.
+    # Three track() completions at once gave two lines in the spool: each
+    # background thread found the end of the file and wrote, and that is not
+    # atomic. Here 40 run concurrently - without the lock in Spool the test
+    # fails.
     Dir.mktmpdir("bw-test") do |dir|
-      sti = File.join(dir, "spool.jsonl")
-      s = Batchwatch::Spool.new(sti)
+      path = File.join(dir, "spool.jsonl")
+      s = Batchwatch::Spool.new(path)
       n = 40
-      klar = Queue.new
+      ready = Queue.new
       start = Thread::ConditionVariable.new
-      laas = Mutex.new
+      lock = Mutex.new
       go = false
 
-      traade = (0...n).map do |i|
+      threads = (0...n).map do |i|
         Thread.new do
-          laas.synchronize do
-            klar << true
-            start.wait(laas) until go
+          lock.synchronize do
+            ready << true
+            start.wait(lock) until go
           end
           s.append("model" => "gpt-5.6-sol", "input_tokens" => i)
         end
       end
-      n.times { klar.pop } # vent til alle traade staar klar
-      laas.synchronize do
+      n.times { ready.pop } # wait until all threads are ready
+      lock.synchronize do
         go = true
         start.broadcast
       end
-      traade.each(&:join)
+      threads.each(&:join)
 
-      poster = linjer(sti)
-      assert_equal n, poster.length
-      assert_equal (0...n).to_a, poster.map { |p| p["input_tokens"] }.sort
+      records = lines(path)
+      assert_equal n, records.length
+      assert_equal (0...n).to_a, records.map { |p| p["input_tokens"] }.sort
     end
   end
 end

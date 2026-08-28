@@ -1,10 +1,10 @@
 package dev.batchwatch;
 
 /**
- * Et ikke-2xx-svar. Naar aldrig kalderen af en offentlig metode - kun den
- * valgfri debug-logger. Egen klasse, saa den kan catch'es ved navn hvis nogen
- * skulle faa brug for det, og saa {@code i_baggrunden} kan skelne en
- * server-fejl (der ER en server) fra "ingen forbindelse".
+ * A non-2xx response. Never reaches the caller of a public method - only the
+ * optional debug logger. Its own class so it can be caught by name if anyone
+ * ever needs to, and so {@code inBackground} can tell a server error (there IS
+ * a server) apart from "no connection".
  */
 public final class HttpError extends RuntimeException {
 

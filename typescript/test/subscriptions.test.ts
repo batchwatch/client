@@ -1,64 +1,64 @@
 /**
- * Abonnement paa udfaldsvarsling fra klienten.
+ * Subscription to outage alerts from the client.
  *
- * Serverruten er pr. noegle: alle tre kald baerer kalderens Bearer-token, og
- * uden en noegle er der ingen at binde abonnementet til. Derfor fejler DE HER
- * metoder IKKE aabent som maalings-vejen - de kaster en klar fejl, saa en
- * bruger der tror han abonnerede ikke tavst stod uden.
+ * The server route is per-key: all three calls carry the caller's Bearer
+ * token, and with no key there is no one to bind the subscription to. So
+ * THESE methods do NOT fail open like the measurement path - they throw a
+ * clear error, so a user who thinks they subscribed is not silently left
+ * without.
  */
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { Batchwatch, BatchwatchAuthError } from '../src/index.ts';
-import { FalskServer } from './helper.ts';
+import { FakeServer } from './helper.ts';
 
-/* Serverens svar-former, taget ordret fra den dokumenterede kontrakt
- * paa /v1/subscriptions (se /docs/alerts): POST returnerer den oprettede
- * raekke (med klartekst-secret KUN naar serveren selv fandt paa den),
- * GET pakker listen i {"subscriptions": [...]}, DELETE svarer
- * {id, revoked}. */
-const GENERERET_SECRET = 'whsec_serveren_fandt_paa_den_her_een_gang';
+/* The server's reply shapes, taken verbatim from the documented contract on
+ * /v1/subscriptions (see /docs/alerts): POST returns the created row (with the
+ * plaintext secret ONLY when the server made it up itself), GET wraps the list
+ * in {"subscriptions": [...]}, DELETE answers {id, revoked}. */
+const GENERATED_SECRET = 'whsec_the_server_made_this_up_once';
 
-test('subscribe() POSTer stien og kroppen og returnerer raekken', async () => {
-  const s = await FalskServer.start();
+test('subscribe() POSTs the path and body and returns the row', async () => {
+  const s = await FakeServer.start();
   try {
-    s.svar['/v1/subscriptions'] = {
-      id: 5, channel: 'webhook', target: 'https://eksempel.dk/hook',
+    s.replies['/v1/subscriptions'] = {
+      id: 5, channel: 'webhook', target: 'https://example.com/hook',
       providers: ['openai'], models: null, min_severity: 'severe',
       created_at: 111, has_secret: true,
-      secret: GENERERET_SECRET,
-      secret_note: 'gemmes krypteret; vises kun her og aldrig igen',
+      secret: GENERATED_SECRET,
+      secret_note: 'stored encrypted; shown only here and never again',
     };
     s.status['/v1/subscriptions'] = 201;
     const bw = new Batchwatch({ baseUrl: s.url, token: 'tk_test', timeoutMs: 2000, spool: null });
     const r = await bw.subscribe({
-      channel: 'webhook', target: 'https://eksempel.dk/hook',
+      channel: 'webhook', target: 'https://example.com/hook',
       providers: 'openai', minSeverity: 'severe',
     });
 
-    // Vi fik raekken tilbage - inkl. engangs-hemmeligheden serveren genererede.
+    // We got the row back - including the one-time secret the server generated.
     assert.equal(r?.['id'], 5);
-    assert.equal(r?.['secret'], GENERERET_SECRET);
+    assert.equal(r?.['secret'], GENERATED_SECRET);
 
-    const kald = s.kaldTil('/v1/subscriptions', 'POST');
-    assert.equal(kald.length, 1, 'der blev ikke POSTet praecis eet abonnement');
-    assert.equal(kald[0]!.path, '/v1/subscriptions');
-    assert.equal(kald[0]!.headers['authorization'], 'Bearer tk_test');
-    // Kroppen bygges KUN af de felter der ikke er undefined; minSeverity
-    // mappes til wire-feltet min_severity.
-    assert.deepEqual(kald[0]!.body, {
-      channel: 'webhook', target: 'https://eksempel.dk/hook',
+    const calls = s.callsTo('/v1/subscriptions', 'POST');
+    assert.equal(calls.length, 1, 'exactly one subscription was not POSTed');
+    assert.equal(calls[0]!.path, '/v1/subscriptions');
+    assert.equal(calls[0]!.headers['authorization'], 'Bearer tk_test');
+    // The body is built ONLY from the fields that are not undefined;
+    // minSeverity maps to the wire field min_severity.
+    assert.deepEqual(calls[0]!.body, {
+      channel: 'webhook', target: 'https://example.com/hook',
       providers: 'openai', min_severity: 'severe',
     });
   } finally {
-    await s.luk();
+    await s.close_();
   }
 });
 
-test('subscribe() slack uden secret', async () => {
-  const s = await FalskServer.start();
+test('subscribe() slack without secret', async () => {
+  const s = await FakeServer.start();
   try {
-    s.svar['/v1/subscriptions'] = {
+    s.replies['/v1/subscriptions'] = {
       id: 6, channel: 'slack', target: 'https://hooks.slack.com/x',
       providers: null, models: null, min_severity: null,
       created_at: 222, has_secret: false,
@@ -69,22 +69,22 @@ test('subscribe() slack uden secret', async () => {
 
     assert.equal(r?.['channel'], 'slack');
     assert.equal(r?.['has_secret'], false);
-    // Slack faar aldrig en secret - og vi sender heller ikke feltet med.
-    const kald = s.kaldTil('/v1/subscriptions', 'POST');
-    assert.deepEqual(kald[0]!.body, {
+    // Slack never gets a secret - and we do not send the field either.
+    const calls = s.callsTo('/v1/subscriptions', 'POST');
+    assert.deepEqual(calls[0]!.body, {
       channel: 'slack', target: 'https://hooks.slack.com/x',
     });
     assert.ok(!('secret' in (r ?? {})));
   } finally {
-    await s.luk();
+    await s.close_();
   }
 });
 
-test('subscriptions() GETter listen (pakket ud)', async () => {
-  const s = await FalskServer.start();
+test('subscriptions() GETs the list (unwrapped)', async () => {
+  const s = await FakeServer.start();
   try {
-    s.svar['/v1/subscriptions'] = { subscriptions: [
-      { id: 1, channel: 'webhook', target: 'https://a.dk/h',
+    s.replies['/v1/subscriptions'] = { subscriptions: [
+      { id: 1, channel: 'webhook', target: 'https://a.example/h',
         providers: null, models: null, min_severity: null,
         created_at: 1, last_ok_at: null, fail_streak: 0, has_secret: true },
       { id: 2, channel: 'slack', target: 'https://hooks.slack.com/y',
@@ -92,66 +92,66 @@ test('subscriptions() GETter listen (pakket ud)', async () => {
         created_at: 2, last_ok_at: 9, fail_streak: 0, has_secret: false },
     ] };
     const bw = new Batchwatch({ baseUrl: s.url, token: 'tk_test', timeoutMs: 2000, spool: null });
-    const liste = await bw.subscriptions();
+    const list = await bw.subscriptions();
 
-    // Metoden pakker { subscriptions: [...] } ud og giver selve listen tilbage.
-    assert.ok(Array.isArray(liste));
-    assert.deepEqual(liste.map((x) => x['id']), [1, 2]);
+    // The method unwraps { subscriptions: [...] } and returns the list itself.
+    assert.ok(Array.isArray(list));
+    assert.deepEqual(list.map((x) => x['id']), [1, 2]);
 
-    const kald = s.kaldTil('/v1/subscriptions', 'GET');
-    assert.equal(kald.length, 1);
-    assert.equal(kald[0]!.headers['authorization'], 'Bearer tk_test');
+    const calls = s.callsTo('/v1/subscriptions', 'GET');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]!.headers['authorization'], 'Bearer tk_test');
   } finally {
-    await s.luk();
+    await s.close_();
   }
 });
 
-test('subscriptions() giver tom liste naar intet findes', async () => {
-  const s = await FalskServer.start();
+test('subscriptions() gives an empty list when there are none', async () => {
+  const s = await FakeServer.start();
   try {
-    s.svar['/v1/subscriptions'] = { subscriptions: [] };
+    s.replies['/v1/subscriptions'] = { subscriptions: [] };
     const bw = new Batchwatch({ baseUrl: s.url, token: 'tk_test', timeoutMs: 2000, spool: null });
     assert.deepEqual(await bw.subscriptions(), []);
   } finally {
-    await s.luk();
+    await s.close_();
   }
 });
 
-test('unsubscribe() DELETEr paa id', async () => {
-  const s = await FalskServer.start();
+test('unsubscribe() DELETEs by id', async () => {
+  const s = await FakeServer.start();
   try {
-    // Det specifikke praefiks foerst: svarFor matcher paa foerste startsWith.
-    s.svar['/v1/subscriptions/7'] = { id: 7, revoked: true };
+    // The specific prefix first: replyFor matches on the first startsWith.
+    s.replies['/v1/subscriptions/7'] = { id: 7, revoked: true };
     const bw = new Batchwatch({ baseUrl: s.url, token: 'tk_test', timeoutMs: 2000, spool: null });
     const r = await bw.unsubscribe(7);
 
     assert.deepEqual(r, { id: 7, revoked: true });
-    const kald = s.kaldTil('/v1/subscriptions/7', 'DELETE');
-    assert.equal(kald.length, 1, 'der blev ikke sendt praecis eet DELETE');
-    assert.equal(kald[0]!.path, '/v1/subscriptions/7');
-    assert.equal(kald[0]!.headers['authorization'], 'Bearer tk_test');
+    const calls = s.callsTo('/v1/subscriptions/7', 'DELETE');
+    assert.equal(calls.length, 1, 'exactly one DELETE was not sent');
+    assert.equal(calls[0]!.path, '/v1/subscriptions/7');
+    assert.equal(calls[0]!.headers['authorization'], 'Bearer tk_test');
   } finally {
-    await s.luk();
+    await s.close_();
   }
 });
 
-test('uden token kastes en klar fejl og der kaldes ikke', async () => {
-  // Ingen tavs no-op: uden noegle er abonnementet en loegn, saa vi siger det.
-  const s = await FalskServer.start();
+test('without a token a clear error is thrown and nothing is called', async () => {
+  // No silent no-op: with no key the subscription is a lie, so we say it.
+  const s = await FakeServer.start();
   try {
-    const bw = new Batchwatch({ baseUrl: s.url, timeoutMs: 2000, spool: null }); // ingen token
+    const bw = new Batchwatch({ baseUrl: s.url, timeoutMs: 2000, spool: null }); // no token
     assert.equal(bw.token, null);
 
     await assert.rejects(
-      () => bw.subscribe({ channel: 'webhook', target: 'https://eksempel.dk/hook' }),
+      () => bw.subscribe({ channel: 'webhook', target: 'https://example.com/hook' }),
       BatchwatchAuthError,
     );
     await assert.rejects(() => bw.subscriptions(), BatchwatchAuthError);
     await assert.rejects(() => bw.unsubscribe(7), BatchwatchAuthError);
 
-    // Og vi naaede aldrig netvaerket - fejlen faldt foer kaldet.
-    assert.equal(s.kald.length, 0);
+    // And we never reached the network - the error came before the call.
+    assert.equal(s.calls.length, 0);
   } finally {
-    await s.luk();
+    await s.close_();
   }
 });

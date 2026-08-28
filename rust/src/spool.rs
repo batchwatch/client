@@ -1,23 +1,22 @@
-//! On-disk spool for maalinger der ikke kunne afleveres.
+//! On-disk spool for measurements that could not be delivered.
 //!
-//! En maaling er mest vaerd praecis naar netvaerket driller, saa det er det
-//! vaerst taenkelige oejeblik at tabe en. Uafleverbare *faerdige* maalinger
-//! bliver derfor lagt i en JSONL-fil og spillet af senere gennem
-//! `POST /v1/calls/complete`.
+//! A measurement is worth most precisely when the network is misbehaving, so
+//! that is the worst possible moment to lose one. Undeliverable *completed*
+//! measurements are therefore written to a JSONL file and replayed later
+//! through `POST /v1/calls/complete`.
 //!
-//! Filformatet er eet JSON-objekt pr. linje, i praecis den form
-//! `/v1/calls/complete` tager imod - det samme format som Python-, Go-, Java-,
-//! TypeScript-, Ruby-, PHP- og .NET-klienterne, saa en spoolfil skrevet af den
-//! ene kan toemmes af den anden.
+//! The file format is one JSON object per line, in exactly the form
+//! `/v1/calls/complete` accepts - the same format as the Python, Go, Java,
+//! TypeScript, Ruby, PHP and .NET clients, so a spool file written by one can be
+//! drained by another.
 //!
-//! Genafspilning kraever en API-noegle: `/v1/calls/complete` tager kalderens
-//! egne tidsstempler og er lukket for anonyme kaldere af den grund. En klient
-//! uden token spooler derfor slet ikke - en fil ingen kan sende er bare en
-//! disklaek (se [`crate::Batchwatch`]-konstruktoeren).
+//! Replay requires an API key: `/v1/calls/complete` takes the caller's own
+//! timestamps and is closed to anonymous callers for that reason. A client with
+//! no token therefore does not spool at all - a file no one can send is just a
+//! disk leak (see the [`crate::Batchwatch`] constructor).
 //!
-//! Traade er haandteret med en `Mutex`; separate processer der deler een
-//! spoolfil er de ikke. Giv hver proces sin egen `BATCHWATCH_SPOOL` hvis det
-//! betyder noget.
+//! Threads are handled with a `Mutex`; separate processes sharing one spool
+//! file are not. Give each process its own `BATCHWATCH_SPOOL` if it matters.
 
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -27,34 +26,34 @@ use std::sync::Mutex;
 use crate::fields::MAX_BYTES;
 use crate::json::{self, Value};
 
-/// En maaling: et JSON-objekt (bevaret noeglerraekkefoelge) i den form
-/// `/v1/calls/complete` tager imod.
+/// A measurement: a JSON object (preserved key order) in the form
+/// `/v1/calls/complete` accepts.
 pub type Record = Vec<(String, Value)>;
 
-/// Append-only JSONL-fil af faerdige maalinger der venter paa levering.
+/// Append-only JSONL file of completed measurements waiting for delivery.
 ///
-/// Hver metode er sikker under samtidige traade og ingen af dem returnerer
-/// nogensinde kalderen en fejl der ville betyde noget: at fejle en spool maa
-/// ikke vaere vaerre end den netvaerksfejl der udloeste den.
+/// Every method is safe under concurrent threads and none of them ever returns
+/// the caller an error that would matter: failing a spool must not be worse
+/// than the network error that triggered it.
 pub struct Spool {
     path: PathBuf,
     pending: PathBuf,
     max_bytes: u64,
-    // Maalingerne kommer fra baggrundstraade, een pr. afsluttet kald. Uden
-    // laasen taber to samtidige afslutninger den ene af sig selv: "find enden,
-    // skriv" er ikke atomart. Set i en test med tre paa een gang: to linjer
-    // naaede frem.
+    // The measurements come from background threads, one per finished call.
+    // Without the lock, two concurrent completions lose one of themselves:
+    // "find the end, write" is not atomic. Seen in a test with three at once:
+    // two lines got through.
     lock: Mutex<()>,
     on_error: Box<dyn Fn(&str) + Send + Sync>,
 }
 
 impl Spool {
-    /// Ny spool med default-loftet (5 MB) og en tavs fejllogger.
+    /// New spool with the default cap (5 MB) and a silent error logger.
     pub fn new<P: AsRef<Path>>(path: P) -> Self {
         Self::with_max_bytes(path, MAX_BYTES)
     }
 
-    /// Ny spool med et eksplicit loft.
+    /// New spool with an explicit cap.
     pub fn with_max_bytes<P: AsRef<Path>>(path: P, max_bytes: u64) -> Self {
         let p = path.as_ref().to_path_buf();
         let mut pending = p.clone().into_os_string();
@@ -68,17 +67,17 @@ impl Spool {
         }
     }
 
-    /// Saet en fejllogger (kaldes ved hver slugt fejl, til debug).
+    /// Set an error logger (called on every swallowed error, for debug).
     pub fn set_logger(&mut self, f: Box<dyn Fn(&str) + Send + Sync>) {
         self.on_error = f;
     }
 
-    /// Stien til spoolfilen.
+    /// The path to the spool file.
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// Stien til pending-filen.
+    /// The path to the pending file.
     pub fn pending_path(&self) -> &Path {
         &self.pending
     }
@@ -87,30 +86,30 @@ impl Spool {
         (self.on_error)(msg);
     }
 
-    // -------------------------------------------------------------- skriv
+    // --------------------------------------------------------------- write
 
-    /// Gem een faerdig maaling. `true` hvis den blev gemt.
+    /// Store one completed measurement. `true` if it was stored.
     ///
-    /// Returnerer aldrig en fejl: at fejle en spool maa ikke vaere vaerre end
-    /// den netvaerksfejl der udloeste den.
+    /// Never returns an error: failing a spool must not be worse than the
+    /// network error that triggered it.
     pub fn append(&self, record: &Record) -> bool {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         match self.write_one(record) {
             Ok(ok) => ok,
             Err(e) => {
-                self.debug(&format!("batchwatch: kunne ikke spoole: {}", e));
+                self.debug(&format!("batchwatch: could not spool: {}", e));
                 false
             }
         }
     }
 
     fn write_one(&self, record: &Record) -> std::io::Result<bool> {
-        // Loftet tjekkes FOER, ikke efter: den foerste (store) append lander
-        // stadig, saa en enkelt fed maaling ikke tabes paa en tom fil.
+        // The cap is checked BEFORE, not after: the first (large) append still
+        // lands, so a single fat measurement is not dropped on an empty file.
         if let Ok(meta) = fs::metadata(&self.path) {
             if meta.len() >= self.max_bytes {
                 self.debug(&format!(
-                    "batchwatch: spool er fuld ({}) - maalingen tabes",
+                    "batchwatch: spool is full ({}) - the measurement is dropped",
                     self.path.display()
                 ));
                 return Ok(false);
@@ -124,11 +123,11 @@ impl Spool {
 
         let line = json::write(&Value::Object(record.clone()));
 
-        // O_RDWR (ikke ren append): vi skal kunne LAESE den sidste byte.
-        // Slutter filen midt i en linje efter et nedbrud, skal den naeste
-        // maaling ikke limes fast paa den - saa taber vi ikke bare den halve
-        // linje, men ogsaa den hele. Vi laeser sidste byte og saetter et
-        // newline foran hvis det mangler.
+        // O_RDWR (not pure append): we need to be able to READ the last byte.
+        // If the file ends mid-line after a crash, the next measurement must
+        // not be glued onto it - otherwise we lose not just the half line but
+        // the whole one too. We read the last byte and prepend a newline if it
+        // is missing.
         let mut f = OpenOptions::new()
             .create(true)
             .read(true)
@@ -145,30 +144,30 @@ impl Spool {
             }
             f.seek(SeekFrom::End(0))?;
         }
-        // EEN skrivning. Deles den op, kan en anden skriver naa at skyde sin
-        // linje ind imellem de to halvdele. (Mutex'en serialiserer skrivere
-        // i processen; den ene write beskytter ogsaa formen paa disken.)
+        // ONE write. If it is split, another writer can slip its line in
+        // between the two halves. (The Mutex serializes writers in the process;
+        // the single write also protects the shape on disk.)
         let out = format!("{}{}\n", prefix, line);
         f.write_all(out.as_bytes())?;
         self.debug(&format!(
-            "batchwatch: maaling spoolet til {}",
+            "batchwatch: measurement spooled to {}",
             self.path.display()
         ));
         Ok(true)
     }
 
-    // --------------------------------------------------------------- laes
+    // ---------------------------------------------------------------- read
 
-    /// Flyt alt spoolet ind i pending-filen og returner det.
+    /// Move everything spooled into the pending file and return it.
     ///
-    /// En tom liste betyder at der ikke er noget at sende - ogsaa naar spoolen
-    /// slet ikke kunne laeses.
+    /// An empty list means there is nothing to send - also when the spool could
+    /// not be read at all.
     pub fn take(&self) -> Vec<Record> {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         match self.take_inner() {
             Ok(recs) => recs,
             Err(e) => {
-                self.debug(&format!("batchwatch: kunne ikke laese spool: {}", e));
+                self.debug(&format!("batchwatch: could not read spool: {}", e));
                 Vec::new()
             }
         }
@@ -180,9 +179,9 @@ impl Spool {
         if recs.is_empty() {
             return Ok(Vec::new());
         }
-        // Raekkefoelgen er med vilje: skriv pending FOER kilden fjernes. Et
-        // nedbrud midt imellem skal give dubletter, ikke tab - en dublet kan
-        // ses og filtreres fra, en tabt maaling findes ikke.
+        // The order is deliberate: write pending BEFORE the source is removed. A
+        // crash in between must produce duplicates, not loss - a duplicate can
+        // be seen and filtered out, a lost measurement does not exist.
         self.write_all_records(&self.pending, &recs)?;
         if self.path.exists() {
             fs::remove_file(&self.path)?;
@@ -190,7 +189,7 @@ impl Spool {
         Ok(recs)
     }
 
-    /// Laeg poster tilbage efter en delvis eller fejlet toemning.
+    /// Put records back after a partial or failed drain.
     pub fn keep(&self, remaining: &[Record]) {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let res = if !remaining.is_empty() {
@@ -202,24 +201,24 @@ impl Spool {
         };
         if let Err(e) = res {
             self.debug(&format!(
-                "batchwatch: kunne ikke skrive spool tilbage: {}",
+                "batchwatch: could not write spool back: {}",
                 e
             ));
         }
     }
 
-    /// Antal poster der venter paa disken. Bedste forsoeg, kaster aldrig.
+    /// Number of records waiting on disk. Best effort, never throws.
     pub fn size(&self) -> usize {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         self.read_file(&self.pending).len() + self.read_file(&self.path).len()
     }
 
-    // -------------------------------------------------------------- privat
+    // -------------------------------------------------------------- private
 
     fn read_file(&self, path: &Path) -> Vec<Record> {
         let content = match fs::read_to_string(path) {
             Ok(c) => c,
-            Err(_) => return Vec::new(), // ikke fundet == ingen poster
+            Err(_) => return Vec::new(), // not found == no records
         };
         let mut out = Vec::new();
         for line in content.lines() {
@@ -230,9 +229,9 @@ impl Spool {
             match json::read(trimmed) {
                 Ok(Value::Object(pairs)) => out.push(pairs),
                 _ => {
-                    // En halvskreven linje efter et nedbrud. Spring den over i
-                    // stedet for at tabe resten af filen.
-                    self.debug("batchwatch: ubrugelig linje i spool sprunget over");
+                    // A half-written line after a crash. Skip it instead of
+                    // losing the rest of the file.
+                    self.debug("batchwatch: unusable line in spool skipped");
                 }
             }
         }

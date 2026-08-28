@@ -1,21 +1,21 @@
-// HTTP/1.0 rullet i haanden over en POSIX BSD-socket.
+// HTTP/1.0 hand-rolled over a POSIX BSD socket.
 //
-// C++'s std har ingen HTTP-klient, og HARD-kravet er nul eksterne libs - saa vi
-// taler HTTP selv, praecis som Go-, Rust- og Java-klienterne holder sig til
-// deres standardbiblioteker. Vi understoetter kun det ene der skal til:
+// C++'s std has no HTTP client, and the HARD requirement is zero external libs -
+// so we speak HTTP ourselves, exactly the way the Go, Rust and Java clients keep
+// to their standard libraries. We support only the one thing we need:
 //
-// - `GET` og `POST`/`PATCH` med en JSON-krop mod `http://host:port/sti`
-// - `Content-Length` (ingen chunked request; svar-body laeses til
-//   forbindelsen lukker, "connection: close")
-// - en bundet connect-timeout (non-blocking connect + `select`) og
-//   `SO_RCVTIMEO`/`SO_SNDTIMEO` paa socket'en, saa en server der accepterer men
-//   aldrig svarer ikke kan holde os fanget
+// - `GET` and `POST`/`PATCH` with a JSON body against `http://host:port/path`
+// - `Content-Length` (no chunked request; the response body is read until the
+//   connection closes, "connection: close")
+// - a bounded connect timeout (non-blocking connect + `select`) and
+//   `SO_RCVTIMEO`/`SO_SNDTIMEO` on the socket, so a server that accepts but
+//   never answers cannot hold us captive
 //
-// Kun `http://` - klienten defaulter til `https://batchwatch.dev`, men TLS kan
-// ikke laves uden en ekstern lib, saa en `https`-URL uden en TLS-terminerende
-// proxy giver en fejl her, som de offentlige metoder saa sluger (fail-open).
-// Til test og til en lokal/proxied opsaetning er `http://` alt der skal til.
-// HELE dette valg er dokumenteret i README under "TLS".
+// `http://` only - the client defaults to `https://batchwatch.dev`, but TLS
+// cannot be done without an external lib, so an `https` URL without a
+// TLS-terminating proxy gives an error here, which the public methods then
+// swallow (fail-open). For tests and a local/proxied setup, `http://` is all
+// that is needed. This WHOLE choice is documented in the README under "TLS".
 #ifndef BATCHWATCH_HTTP_HPP
 #define BATCHWATCH_HTTP_HPP
 
@@ -25,15 +25,14 @@
 namespace batchwatch {
 namespace http {
 
-// Et minimalt HTTP-svar: statuskode og raa body.
+// A minimal HTTP response: status code and raw body.
 struct Response {
     int status = 0;
     std::string body;
 };
 
-// Resultatet af et kald: enten et svar eller en fejltekst. Kun teksten
-// betyder noget - de offentlige metoder logger den til debug-loggeren og
-// sluger den.
+// The result of a call: either a response or an error message. Only the message
+// matters - the public methods log it to the debug logger and swallow it.
 struct Result {
     bool ok = false;
     Response response;
@@ -53,17 +52,20 @@ struct Result {
     }
 };
 
-// Udfoer eet HTTP-kald. `body` er allerede-serialiseret JSON (tom => ingen
-// krop; brug `has_body` til at skelne en tom-men-tilstede krop). `timeout_s`
-// gaelder baade connect, read og write.
+// Perform one HTTP call. `body` is already-serialized JSON (empty => no body;
+// use `has_body` to distinguish an empty-but-present body). `timeout_s` applies
+// to connect, read and write alike.
 //
-// Returnerer et Result med et Response uanset statuskode; kun transport-fejl
-// giver `ok=false`. Kalderen (Batchwatch::call) laver ikke-2xx om til en fejl
-// selv, saa baade transport- og HTTP-fejl behandles ens af de offentlige
-// metoder.
+// Returns a Result with a Response regardless of status code; only a transport
+// error gives `ok=false`. The caller (Batchwatch::call) turns non-2xx into an
+// error itself, so both transport and HTTP errors are handled the same by the
+// public methods.
+// `idem` is an optional Idempotency-Key (empty => no header). On the write
+// routes it lets the server dedup a resend (#30).
 Result request(const std::string& method, const std::string& url,
                const std::string& body, bool has_body, const std::string& token,
-               const std::string& user_agent, double timeout_s);
+               const std::string& user_agent, const std::string& idem,
+               double timeout_s);
 
 }  // namespace http
 }  // namespace batchwatch

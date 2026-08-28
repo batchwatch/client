@@ -1,4 +1,4 @@
-# C++ build/test-artefakter - byggeoutput commit'es aldrig.
+# C++ build/test artifacts - build output is never committed.
 build/
 *.o
 *.a

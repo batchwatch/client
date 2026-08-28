@@ -17,8 +17,8 @@ Gem::Specification.new do |spec|
   spec.homepage = "https://batchwatch.dev"
   spec.license = "MIT"
 
-  # Ruby 3.1 er hvad der er verificeret. Syntaksen holder paa 3.0+, men vi
-  # paastaar ikke mere end vi har koert.
+  # Ruby 3.1 is what has been verified. The syntax holds on 3.0+, but we do not
+  # claim more than we have run.
   spec.required_ruby_version = ">= 3.0"
 
   spec.metadata = {
@@ -34,9 +34,9 @@ Gem::Specification.new do |spec|
   ]
   spec.require_paths = ["lib"]
 
-  # Med vilje ingen runtime-afhaengigheder. Standardbiblioteket kan det hele,
-  # og en klient man skal installere afhaengigheder for at proeve, bliver ikke
-  # proevet.
+  # Deliberately no runtime dependencies. The standard library can do all of
+  # it, and a client you have to install dependencies to try does not get
+  # tried.
   spec.add_development_dependency "minitest", "~> 5.15"
   spec.add_development_dependency "rake", "~> 13.0"
 end

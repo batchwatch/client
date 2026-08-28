@@ -1,5 +1,5 @@
-// Implementering af batchwatch-klienten. Se client.hpp for de to regler der
-// former den (fejler aldrig opad; sender aldrig indhold) og for API'et.
+// Implementation of the batchwatch client. See client.hpp for the two rules
+// that shape it (never fails upward; never sends content) and for the API.
 #include "batchwatch/client.hpp"
 
 #include <algorithm>
@@ -13,8 +13,8 @@ namespace batchwatch {
 
 namespace {
 
-// URL-encode en query-vaerdi (percent-encoding af alt der ikke er et
-// uforbeholdent tegn). Hand-rullet, saa vi holder os til std.
+// URL-encode a query value (percent-encoding everything that is not an
+// unreserved character). Hand-rolled, so we stay within std.
 std::string enc(const std::string& s) {
     static const char* hex = "0123456789ABCDEF";
     std::string out;
@@ -45,7 +45,7 @@ double monotonic_s() {
 std::shared_ptr<Batchwatch> Batchwatch::create(const Options& o) {
     std::shared_ptr<Batchwatch> bw(new Batchwatch());
 
-    // Token: eksplicit, ellers $BATCHWATCH_TOKEN. Tom streng => ingen token.
+    // Token: explicit, else $BATCHWATCH_TOKEN. Empty string => no token.
     if (o.token_set_) {
         bw->token_ = o.token_;
     } else {
@@ -56,39 +56,39 @@ std::shared_ptr<Batchwatch> Batchwatch::create(const Options& o) {
         bw->token_.clear();
     }
 
-    // Base-URL: eksplicit, ellers standard. Trim efterstillede '/'.
-    std::string base = o.base_url_set_ ? o.base_url_ : fields::standard_url();
+    // Base URL: explicit, else the default. Trim trailing '/'.
+    std::string base = o.base_url_set_ ? o.base_url_ : fields::default_url();
     while (!base.empty() && base.back() == '/') {
         base.pop_back();
     }
     bw->base_ = base;
 
-    double to = o.timeout_set_ ? o.timeout_ : fields::standard_timeout();
+    double to = o.timeout_set_ ? o.timeout_ : fields::default_timeout();
     bw->timeout_ = (to > 0.0) ? to : 2.0;
 
     bw->enabled_ = o.enabled_;
     bw->logger_ = o.logger_;
 
-    // Sti: Unset -> default; Off -> fra; Path -> den oplyste sti.
+    // Path: Unset -> default; Off -> off; Path -> the given path.
     bool have_path = false;
-    std::string sti;
+    std::string spool_path;
     switch (o.spool_choice_) {
         case Options::SpoolChoice::Unset:
-            sti = fields::standard_spool(have_path);
+            spool_path = fields::default_spool(have_path);
             break;
         case Options::SpoolChoice::Off:
             have_path = false;
             break;
         case Options::SpoolChoice::Path:
-            sti = o.spool_;
+            spool_path = o.spool_;
             have_path = true;
             break;
     }
 
-    // Uden noegle kan /v1/calls/complete ikke tage imod, saa en spoolfil ville
-    // aldrig kunne sendes. Saa lader vi vaere med at skrive den.
+    // Without a key /v1/calls/complete cannot accept, so a spool file could
+    // never be sent. So we do not write it.
     if (have_path && !bw->token_.empty()) {
-        bw->spool_ = std::make_shared<Spool>(sti);
+        bw->spool_ = std::make_shared<Spool>(spool_path);
         Logger lg = bw->logger_;
         if (lg) {
             bw->spool_->set_logger([lg](const std::string& m) { lg(m); });
@@ -96,8 +96,8 @@ std::shared_ptr<Batchwatch> Batchwatch::create(const Options& o) {
     } else {
         if (have_path && bw->token_.empty()) {
             bw->log(
-                "batchwatch: ingen token - spool slaaet fra "
-                "(/v1/calls/complete kraever en noegle)");
+                "batchwatch: no token - spool disabled "
+                "(/v1/calls/complete requires a key)");
         }
         bw->spool_ = nullptr;
     }
@@ -106,16 +106,16 @@ std::shared_ptr<Batchwatch> Batchwatch::create(const Options& o) {
 }
 
 Batchwatch::~Batchwatch() {
-    // Vent paa udestaaende afsendelser saa en detached traad ikke roerer et
-    // doedt objekt. shared_from_this holder os i live saa laenge en traad
-    // koerer, saa naar destruktoren naas, er de allerede faerdige - men vi
-    // joiner for en sikkerheds skyld hvad der maatte vaere tilbage.
+    // Wait for outstanding submissions so a detached thread does not touch a
+    // dead object. shared_from_this keeps us alive as long as a thread is
+    // running, so by the time the destructor is reached they are already done -
+    // but we join whatever might be left just to be safe.
     flush();
 }
 
 json::Value Batchwatch::call(const std::string& path, const std::string& method,
                              const json::Value* body, double timeout_s,
-                             bool& ok) {
+                             bool& ok, const std::string& idem) {
     double to = (timeout_s > 0.0) ? timeout_s : timeout_;
     std::string data;
     bool has_body = false;
@@ -127,17 +127,17 @@ json::Value Batchwatch::call(const std::string& path, const std::string& method,
     std::string url = base_ + path;
 
     http::Result res =
-        http::request(method, url, data, has_body, token_, ua, to);
+        http::request(method, url, data, has_body, token_, ua, idem, to);
     if (!res.ok) {
         ok = false;
         return json::Value::null();
     }
     if (res.response.status < 200 || res.response.status >= 300) {
-        ok = false;  // ikke-2xx behandles som fejl (som Rust-klienten)
+        ok = false;  // non-2xx is treated as an error (like the Rust client)
         return json::Value::null();
     }
     ok = true;
-    // Tom krop -> null-Value; ellers parses til et objekt.
+    // Empty body -> null-Value; otherwise parsed into an object.
     return json::read_object(res.response.body);
 }
 
@@ -150,10 +150,10 @@ void Batchwatch::background(
     std::thread t([me, fn]() { fn(me); });
 
     std::lock_guard<std::mutex> guard(threads_lock_);
-    // Ryd op i faerdige traade (join dem der er faerdige) saa listen ikke
-    // vokser uden ende. En joinable traad hvis funktion er faerdig joiner
-    // hurtigt; men vi kan ikke billigt vide om den er faerdig, saa vi lader
-    // flush() om oprydningen og gemmer bare handles her.
+    // Clean up finished threads (join the ones that are done) so the list does
+    // not grow without end. A joinable thread whose function is done joins
+    // quickly; but we cannot cheaply know whether it is done, so we leave the
+    // cleanup to flush() and just store handles here.
     threads_.push_back(std::move(t));
 }
 
@@ -181,7 +181,7 @@ json::Value Batchwatch::wait_now(const std::string& model,
     json::Value r = call(q, "GET", nullptr, 0.0, ok);
     if (!ok || r.is_null()) {
         if (!ok) {
-            log("batchwatch wait fejlede");
+            log("batchwatch wait failed");
         }
         return json::Value::null();
     }
@@ -213,7 +213,7 @@ json::Value Batchwatch::advice(const std::string& model, const Advice& a) {
     bool ok = false;
     json::Value r = call(q, "GET", nullptr, 0.0, ok);
     if (!ok) {
-        log("batchwatch advice fejlede");
+        log("batchwatch advice failed");
         return json::Value::null();
     }
     return r;
@@ -225,26 +225,26 @@ bool Batchwatch::should_batch(const std::string& model, const Advice& a) {
     if (r.is_null()) {
         return fallback;
     }
-    bool svar = fallback;
+    bool reply = fallback;
     const json::Value* verdict = r.get("verdict");
     if (verdict && verdict->as_str()) {
         const std::string& v = *verdict->as_str();
         if (v == "run_batch") {
-            svar = true;
+            reply = true;
         } else if (v == "run_sync" || v == "batch_at") {
-            svar = false;
+            reply = false;
         }
     }
-    husk_raad(model, svar, a, r);
-    return svar;
+    remember_advice(model, reply, a, r);
+    return reply;
 }
 
 namespace {
-// Laes et numerisk felt fra serverens svar som double. Returnerer true + saetter
-// `out` hvis feltet findes og er et tal (Int eller Float); ellers false, saa en
-// manglende percentil udelades i stedet for at opfinde et nul (regel #30).
-bool read_number(const json::Value& svar, const char* navn, double& out) {
-    const json::Value* v = svar.get(navn);
+// Read a numeric field from the server's reply as a double. Returns true + sets
+// `out` if the field is present and is a number (Int or Float); else false, so a
+// missing percentile is omitted rather than inventing a zero (rule #30).
+bool read_number(const json::Value& reply, const char* name, double& out) {
+    const json::Value* v = reply.get(name);
     if (!v) {
         return false;
     }
@@ -261,36 +261,36 @@ bool read_number(const json::Value& svar, const char* navn, double& out) {
 }
 }  // namespace
 
-void Batchwatch::husk_raad(const std::string& model, bool acted_verdict,
-                           const Advice& a, const json::Value& svar) {
-    Raad r;
+void Batchwatch::remember_advice(const std::string& model, bool acted_verdict,
+                                 const Advice& a, const json::Value& reply) {
+    RecordedAdvice r;
     r.acted_verdict = acted_verdict;
     if (a.max_wait_set_) {
-        double sek = 0.0;
-        if (fields::sekunder(a.max_wait_, sek)) {
+        double secs = 0.0;
+        if (fields::parse_seconds(a.max_wait_, secs)) {
             r.has_deadline = true;
-            r.deadline_s = sek;
+            r.deadline_s = secs;
         }
     }
     double p = 0.0;
-    if (read_number(svar, "p50_s", p)) {
+    if (read_number(reply, "p50_s", p)) {
         r.has_p50 = true;
         r.quoted_p50_s = p;
     }
-    if (read_number(svar, "p90_s", p)) {
+    if (read_number(reply, "p90_s", p)) {
         r.has_p90 = true;
         r.quoted_p90_s = p;
     }
-    std::lock_guard<std::mutex> g(raad_lock_);
-    raad_[model] = r;
+    std::lock_guard<std::mutex> g(advice_lock_);
+    advice_[model] = r;
 }
 
-Raad Batchwatch::hent_raad(const std::string& model, bool& found) {
-    std::lock_guard<std::mutex> g(raad_lock_);
-    auto it = raad_.find(model);
-    if (it == raad_.end()) {
+RecordedAdvice Batchwatch::recall_advice(const std::string& model, bool& found) {
+    std::lock_guard<std::mutex> g(advice_lock_);
+    auto it = advice_.find(model);
+    if (it == advice_.end()) {
         found = false;
-        return Raad();
+        return RecordedAdvice();
     }
     found = true;
     return it->second;
@@ -307,8 +307,8 @@ std::size_t Batchwatch::flush_spool(double timeout_s) {
     if (!spool_ || !enabled_) {
         return 0;
     }
-    std::vector<Record> poster = spool_->take();
-    if (poster.empty()) {
+    std::vector<Record> records = spool_->take();
+    if (records.empty()) {
         return 0;
     }
     double to = timeout_s;
@@ -316,26 +316,33 @@ std::size_t Batchwatch::flush_spool(double timeout_s) {
         to = (timeout_ > 10.0) ? timeout_ : 10.0;
     }
 
-    std::size_t sendt = 0;
-    std::vector<Record> rest = std::move(poster);
+    std::size_t sent = 0;
+    std::vector<Record> rest = std::move(records);
     std::size_t idx = 0;
     while (idx < rest.size()) {
         std::size_t n = std::min(fields::MAX_BATCH, rest.size() - idx);
         json::Array arr;
         arr.reserve(n);
+        std::vector<json::Pairs> group;
+        group.reserve(n);
         for (std::size_t k = 0; k < n; ++k) {
+            group.push_back(rest[idx + k]);
             arr.push_back(json::Value::object(rest[idx + k]));
         }
         json::Value body = json::Value::array(std::move(arr));
 
+        // The key is derived from the group itself: a replay after a crash
+        // chunks the records the same way (the spool preserves the order), so
+        // the key is the same and the server dedups the double write (#30).
+        std::string idem = fields::idem_complete(group);
         bool ok = false;
-        json::Value r = call("/v1/calls/complete", "POST", &body, to, ok);
+        json::Value r = call("/v1/calls/complete", "POST", &body, to, ok, idem);
         if (!ok) {
-            log("batchwatch: spool kunne ikke sendes");
-            // Gruppen der fejlede bliver liggende sammen med resten.
+            log("batchwatch: spool could not be sent");
+            // The group that failed stays put together with the rest.
             std::vector<Record> keep(rest.begin() + idx, rest.end());
             spool_->keep(keep);
-            return sendt;
+            return sent;
         }
         std::int64_t accepted = 0;
         if (!r.is_null()) {
@@ -351,16 +358,16 @@ std::size_t Batchwatch::flush_spool(double timeout_s) {
                 std::int64_t rn = 0;
                 if (rej->as_i64(rn) && rn > 0) {
                     log("batchwatch: " + std::to_string(rn) +
-                        " spoolede maalinger blev afvist og er droppet");
+                        " spooled measurements were rejected and are dropped");
                 }
             }
         }
-        sendt += static_cast<std::size_t>(accepted);
+        sent += static_cast<std::size_t>(accepted);
         idx += n;
     }
     spool_->keep(std::vector<Record>());
-    log("batchwatch: " + std::to_string(sendt) + " spoolede maalinger sendt");
-    return sendt;
+    log("batchwatch: " + std::to_string(sent) + " spooled measurements sent");
+    return sent;
 }
 
 void Batchwatch::maybe_drain_spool() {
@@ -380,11 +387,11 @@ void Batchwatch::maybe_drain_spool() {
     flush_spool(0.0);
 }
 
-void Batchwatch::spool_measurement(const Record& krop) {
+void Batchwatch::spool_measurement(const Record& body) {
     if (spool_) {
-        spool_->append(krop);
+        spool_->append(body);
     } else {
-        log("batchwatch: maalingen gik tabt (ingen spool)");
+        log("batchwatch: the measurement was lost (no spool)");
     }
 }
 
@@ -403,31 +410,33 @@ std::shared_ptr<Tracking> Tracking::start(std::shared_ptr<Batchwatch> bw,
                                ? json::Value::str(opts.endpoint_)
                                : json::Value::null();
 
-    t->krop_.emplace_back("provider", json::Value::str(opts.provider_));
-    t->krop_.emplace_back("model", json::Value::str(model));
-    t->krop_.emplace_back("mode", json::Value::str(opts.mode_));
-    t->krop_.emplace_back(
+    t->body_.emplace_back("provider", json::Value::str(opts.provider_));
+    t->body_.emplace_back("model", json::Value::str(model));
+    t->body_.emplace_back("mode", json::Value::str(opts.mode_));
+    t->body_.emplace_back(
         "requests",
         json::Value::integer(static_cast<std::int64_t>(opts.requests_)));
-    t->krop_.emplace_back("endpoint", endpoint);
+    t->body_.emplace_back("endpoint", endpoint);
 
     if (!bw->enabled_) {
-        t->signal_ready();  // intet at vente paa
+        t->signal_ready();  // nothing to wait for
         return t;
     }
 
-    // Byg start-kroppen NU, paa kalderens traad, saa tidsstemplet er den
-    // rigtige afsendelsestid.
-    json::Pairs start_body = t->krop_;
+    // Build the start body NOW, on the caller's thread, so the timestamp is the
+    // real submission time.
+    json::Pairs start_body = t->body_;
     start_body.emplace_back("input_tokens", t->input_tokens_.to_json());
     start_body.emplace_back("started_at", json::Value::str(fields::iso(t->t0_)));
-    json::Pairs start_clean = fields::rens(std::move(start_body));
+    json::Pairs start_clean = fields::strip(std::move(start_body));
+    // The key is derived from the start body, so it is deterministic per record.
+    std::string start_idem = fields::idem_start(start_clean);
 
     std::shared_ptr<TrackShared> shared = t->shared_;
-    bw->background([shared, start_clean](std::shared_ptr<Batchwatch> bw) {
+    bw->background([shared, start_clean, start_idem](std::shared_ptr<Batchwatch> bw) {
         json::Value body = json::Value::object(start_clean);
         bool ok = false;
-        json::Value r = bw->call("/v1/calls", "POST", &body, 0.0, ok);
+        json::Value r = bw->call("/v1/calls", "POST", &body, 0.0, ok, start_idem);
         if (ok && r.is_object()) {
             const json::Value* id = r.get("id");
             if (id && id->as_str()) {
@@ -439,7 +448,7 @@ std::shared_ptr<Tracking> Tracking::start(std::shared_ptr<Batchwatch> bw,
             if (warning && warning->as_str()) {
                 bw->log("batchwatch: " + *warning->as_str());
             }
-            // Signaler foer selv-toemningen, saa afslutningen ikke venter.
+            // Signal before the self-drain, so the completion does not wait.
             {
                 std::lock_guard<std::mutex> g(shared->ready_lock);
                 shared->ready = true;
@@ -448,7 +457,7 @@ std::shared_ptr<Tracking> Tracking::start(std::shared_ptr<Batchwatch> bw,
             bw->maybe_drain_spool();
         } else {
             if (!ok) {
-                bw->log("batchwatch utilgaengelig");
+                bw->log("batchwatch unreachable");
             }
             std::lock_guard<std::mutex> g(shared->ready_lock);
             shared->ready = true;
@@ -473,7 +482,7 @@ void Tracking::started(std::uint64_t input_tokens) {
 void Tracking::done(const DoneOpts& opts) {
     bool was_finished = shared_->finished.exchange(true);
     if (was_finished) {
-        return;  // allerede afsluttet
+        return;  // already closed
     }
 
     double end = fields::now_s();
@@ -486,24 +495,24 @@ void Tracking::done(const DoneOpts& opts) {
         input_tokens = input_tokens_;
     }
     double t0 = t0_;
-    json::Pairs krop = krop_;
+    json::Pairs body = body_;
     std::shared_ptr<TrackShared> shared = shared_;
 
-    // Udfaldsmaalingen (#101): det seneste raad for DENNE model, haeftet paa
-    // afslutningen. Intet raad -> tomt -> felterne udelades helt.
+    // The outcome measurement (#101): the latest advice for THIS model, attached
+    // to the completion. No advice -> empty -> the fields are omitted entirely.
     std::string model;
-    for (const auto& kv : krop) {
+    for (const auto& kv : body) {
         if (kv.first == "model" && kv.second.as_str()) {
             model = *kv.second.as_str();
             break;
         }
     }
-    bool har_raad = false;
-    Raad raad = bw_->hent_raad(model, har_raad);
-    json::Pairs raad_felter = har_raad ? raad.udfaldsfelter() : json::Pairs();
+    bool has_advice = false;
+    RecordedAdvice advice = bw_->recall_advice(model, has_advice);
+    json::Pairs advice_fields = has_advice ? advice.outcome_fields() : json::Pairs();
 
     bw_->background([=](std::shared_ptr<Batchwatch> bw) {
-        // Vent kort paa at id'et lander fra start-kaldet.
+        // Wait briefly for the id to land from the start call.
         {
             std::unique_lock<std::mutex> lk(shared->ready_lock);
             auto deadline = std::chrono::steady_clock::now() +
@@ -522,18 +531,18 @@ void Tracking::done(const DoneOpts& opts) {
             }
         }
 
-        // Den fulde krop til /v1/calls/complete-fald-tilbage og spool.
-        json::Pairs full = krop;
+        // The full body for the /v1/calls/complete fallback and the spool.
+        json::Pairs full = body;
         full.emplace_back("input_tokens", input_tokens.to_json());
         full.emplace_back("output_tokens", output_tokens.to_json());
         full.emplace_back("status", json::Value::str(status));
         full.emplace_back("started_at", json::Value::str(fields::iso(t0)));
         full.emplace_back("ended_at", json::Value::str(fields::iso(end)));
         full.emplace_back("ttfb_ms", ttfb_ms.to_json());
-        for (const auto& kv : raad_felter) {
+        for (const auto& kv : advice_fields) {
             full.emplace_back(kv.first, kv.second);
         }
-        json::Pairs full_clean = fields::rens(std::move(full));
+        json::Pairs full_clean = fields::strip(std::move(full));
 
         if (have_id) {
             json::Pairs patch;
@@ -541,32 +550,37 @@ void Tracking::done(const DoneOpts& opts) {
             patch.emplace_back("output_tokens", output_tokens.to_json());
             patch.emplace_back("ttfb_ms", ttfb_ms.to_json());
             patch.emplace_back("ended_at", json::Value::str(fields::iso(end)));
-            for (const auto& kv : raad_felter) {
+            for (const auto& kv : advice_fields) {
                 patch.emplace_back(kv.first, kv.second);
             }
-            json::Pairs patch_clean = fields::rens(std::move(patch));
+            json::Pairs patch_clean = fields::strip(std::move(patch));
             json::Value patch_body = json::Value::object(patch_clean);
             bool ok = false;
             bw->call("/v1/calls/" + id, "PATCH", &patch_body, 0.0, ok);
             if (ok) {
                 return;
             }
-            // Serveren har allerede starten. En spoolet genindsendelse kan
-            // derfor give en dublet hvis PATCH'en naaede frem alligevel -
-            // valgt med vilje: en dublet kan ses i datasaettet, en tabt maaling
-            // kan ikke.
-            bw->log("batchwatch: PATCH fejlede - spooler");
+            // The server already has the start. A spooled resend can therefore
+            // produce a duplicate if the PATCH did arrive after all - chosen on
+            // purpose: a duplicate can be seen in the dataset, a lost
+            // measurement cannot.
+            bw->log("batchwatch: PATCH failed - spooling");
             bw->spool_measurement(full_clean);
             return;
         }
 
-        // Start-kaldet naaede aldrig frem. Send hele maalingen paa een gang i
-        // stedet for at tabe den.
+        // The start call never arrived. Send the whole measurement at once
+        // instead of losing it. The key is derived from the measurement, so a
+        // later spool replay of exactly this record carries the SAME key and is
+        // deduped (#30).
+        std::vector<json::Pairs> complete_group{full_clean};
+        std::string complete_idem = fields::idem_complete(complete_group);
         json::Value complete_body = json::Value::object(full_clean);
         bool ok = false;
-        bw->call("/v1/calls/complete", "POST", &complete_body, 0.0, ok);
+        bw->call("/v1/calls/complete", "POST", &complete_body, 0.0, ok,
+                 complete_idem);
         if (!ok) {
-            bw->log("batchwatch: complete fejlede - spooler");
+            bw->log("batchwatch: complete failed - spooling");
             bw->spool_measurement(full_clean);
         }
     });

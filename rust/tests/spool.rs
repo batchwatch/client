@@ -1,7 +1,8 @@
-//! Spoolen: maalinger gaar ikke tabt fordi netvaerket var nede.
+//! The spool: measurements are not lost because the network was down.
 //!
-//! Det er praecis naar netvaerket driller at en maaling er interessant, saa det
-//! er praecis der en klient uden en spool taber det den ellers ville have vidst.
+//! It is precisely when the network misbehaves that a measurement is
+//! interesting, so it is precisely there that a client without a spool loses
+//! what it would otherwise have known.
 
 mod helper;
 
@@ -36,10 +37,10 @@ fn measurement_lands_on_disk_when_server_is_down() {
     bw.flush();
 
     let recs = lines(&path);
-    assert_eq!(recs.len(), 1, "forventede 1 spoolet post, fik {}", recs.len());
+    assert_eq!(recs.len(), 1, "expected 1 spooled record, got {}", recs.len());
     let p = &recs[0];
-    // Hele maalingen skal vaere der - ellers kan /v1/calls/complete ikke tage
-    // imod den senere.
+    // The whole measurement must be there - otherwise /v1/calls/complete cannot
+    // accept it later.
     assert_eq!(field(p, "model"), Some(&Value::Str("gpt-5.6-sol".to_string())));
     assert_eq!(field(p, "provider"), Some(&Value::Str("openai".to_string())));
     assert_eq!(field(p, "mode"), Some(&Value::Str("batch".to_string())));
@@ -49,13 +50,13 @@ fn measurement_lands_on_disk_when_server_is_down() {
     let started = field(p, "started_at").and_then(|v| v.as_str()).unwrap_or("");
     assert!(
         started.ends_with('Z') && !started.is_empty(),
-        "started_at skal vaere en Z-termineret ISO-streng, fik {:?}",
+        "started_at must be a Z-terminated ISO string, got {:?}",
         started
     );
     let ended = field(p, "ended_at").and_then(|v| v.as_str()).unwrap_or("");
     assert!(
         ended.ends_with('Z') && !ended.is_empty(),
-        "ended_at skal vaere en Z-termineret ISO-streng, fik {:?}",
+        "ended_at must be a Z-terminated ISO string, got {:?}",
         ended
     );
 }
@@ -69,7 +70,7 @@ fn spooled_is_sent_later() {
         t.done(DoneOpts::default().output_tokens(40));
     }
     down.flush();
-    assert_eq!(lines(&path).len(), 3, "forventede 3 poster spoolet");
+    assert_eq!(lines(&path).len(), 3, "expected 3 records spooled");
 
     let s = FakeServer::start();
     let up = Batchwatch::new(
@@ -82,30 +83,30 @@ fn spooled_is_sent_later() {
     assert_eq!(
         up.flush_spool(None),
         3,
-        "flush_spool skulle rapportere 3 accepteret"
+        "flush_spool should report 3 accepted"
     );
 
     let complete = s.calls_to("/v1/calls/complete", "POST");
-    assert_eq!(complete.len(), 1, "forventede praecis een bulk-POST");
+    assert_eq!(complete.len(), 1, "expected exactly one bulk POST");
     let arr = complete[0].body.as_ref().and_then(|b| b.as_array());
     assert!(
         arr.map(|a| a.len()) == Some(3),
-        "bulk-POST-kroppen skulle vaere et 3-element array, fik {:?}",
+        "the bulk POST body should be a 3-element array, got {:?}",
         complete[0].body
     );
     assert_eq!(
         complete[0].headers.get("authorization").map(|s| s.as_str()),
         Some("Bearer tk_test"),
-        "bulk-POST skulle baere token'en"
+        "the bulk POST should carry the token"
     );
     assert!(
         !std::path::Path::new(&path).exists(),
-        "spoolfilen skal vaere vaek efter en fuld toemning"
+        "the spool file must be gone after a full drain"
     );
     let pending = format!("{}.pending", path);
     assert!(
         !std::path::Path::new(&pending).exists(),
-        "pending-filen skal vaere vaek efter en fuld toemning"
+        "the pending file must be gone after a full drain"
     );
 }
 
@@ -117,22 +118,22 @@ fn failed_send_loses_nothing() {
     sp.append(&rec(vec![("model", Value::Str("m".to_string())), ("input_tokens", Value::Int(2))]));
 
     let bw = spooling_client(&closed_port(), &path);
-    assert_eq!(bw.flush_spool(None), 0, "en fejlet toemning skal accepte 0");
+    assert_eq!(bw.flush_spool(None), 0, "a failed drain must accept 0");
 
     let pending = format!("{}.pending", path);
     assert_eq!(
         lines(&pending).len(),
         2,
-        "de to poster skal holdes i .pending"
+        "the two records must be held in .pending"
     );
-    // ... og det naeste forsoeg tager dem med igen.
-    assert_eq!(Spool::new(&path).size(), 2, "size() skal stadig se 2");
+    // ... and the next attempt takes them along again.
+    assert_eq!(Spool::new(&path).size(), 2, "size() must still see 2");
 }
 
 #[test]
 fn without_token_there_is_no_spool() {
-    // /v1/calls/complete kraever en noegle. En fil vi aldrig kan sende er ikke
-    // datasikkerhed, det er en disklaek - saa vi lader vaere.
+    // /v1/calls/complete requires a key. A file we can never send is not data
+    // safety, it is a disk leak - so we do not write it.
     let path = temp_spool("no-token");
     let bw = Batchwatch::new(
         Options::default()
@@ -140,13 +141,13 @@ fn without_token_there_is_no_spool() {
             .timeout(0.5)
             .spool(&path),
     );
-    assert!(!bw.spool_active(), "ingen token betyder ingen spool");
+    assert!(!bw.spool_active(), "no token means no spool");
     let t = bw.track("gpt-5.6-sol", TrackOpts::default().input_tokens(10));
     t.done(DoneOpts::default().output_tokens(5));
     bw.flush();
     assert!(
         !std::path::Path::new(&path).exists(),
-        "ingen spoolfil skulle vaere skrevet uden en token"
+        "no spool file should have been written without a token"
     );
 }
 
@@ -159,27 +160,27 @@ fn spool_can_be_turned_off() {
             .timeout(0.5)
             .spool_disabled(),
     );
-    assert!(!bw.spool_active(), "spool_disabled skal lade spoolen vaere inaktiv");
-    assert_eq!(bw.flush_spool(None), 0, "flush_spool uden spool skal vaere 0");
+    assert!(!bw.spool_active(), "spool_disabled must leave the spool inactive");
+    assert_eq!(bw.flush_spool(None), 0, "flush_spool without a spool must be 0");
 }
 
 #[test]
 fn spool_has_a_cap() {
-    // En uges outage maa ikke fylde brugerens disk.
+    // A week-long outage must not fill the user's disk.
     let path = temp_spool("cap");
     let sp = Spool::with_max_bytes(&path, 100);
     assert!(
         sp.append(&rec(vec![("model", Value::Str("m".repeat(150)))])),
-        "foerste (store) append skal stadig lande - loftet tjekkes foer, ikke efter"
+        "the first (large) append must still land - the cap is checked before, not after"
     );
     assert!(
-        !sp.append(&rec(vec![("model", Value::Str("een mere".to_string()))])),
-        "append forbi loftet skal afvises"
+        !sp.append(&rec(vec![("model", Value::Str("one more".to_string()))])),
+        "an append past the cap must be rejected"
     );
     assert_eq!(
         lines(&path).len(),
         1,
-        "kun den foerste post skal ligge paa disken"
+        "only the first record must be on disk"
     );
 }
 
@@ -189,7 +190,7 @@ fn half_line_after_crash_does_not_cost_the_rest() {
     let sp = Spool::new(&path);
     sp.append(&rec(vec![("model", Value::Str("a".to_string()))]));
 
-    // Simuler et nedbrud midt i en skrivning: haeft en halv linje paa i haanden.
+    // Simulate a crash mid-write: append a half line by hand.
     {
         use std::io::Write;
         let mut f = std::fs::OpenOptions::new()
@@ -205,20 +206,20 @@ fn half_line_after_crash_does_not_cost_the_rest() {
         .iter()
         .filter_map(|r| field(r, "model").and_then(|v| v.as_str()).map(|s| s.to_string()))
         .collect();
-    // Den halve linje "b" springes over; "a" og "c" overlever.
+    // The half line "b" is skipped; "a" and "c" survive.
     assert_eq!(
         models,
         vec!["a".to_string(), "c".to_string()],
-        "forventede [a c] efter et nedbrud midt i en skrivning, fik {:?}",
+        "expected [a c] after a crash mid-write, got {:?}",
         models
     );
 }
 
 #[test]
 fn concurrent_finishes_do_not_lose_measurements() {
-    // Samme regression som Python-klienten havde: "find enden af filen, skriv"
-    // er ikke atomart. Her er skrivningen guardet af en Mutex og en enkelt
-    // write, men testen skal fange det hvis nogen senere braekker det.
+    // The same regression the Python client had: "find the end of the file,
+    // write" is not atomic. Here the write is guarded by a Mutex and a single
+    // write, but the test must catch it if someone later breaks it.
     let path = temp_spool("concurrent");
     let sp = Arc::new(Spool::new(&path));
     let mut handles = Vec::new();
@@ -239,7 +240,7 @@ fn concurrent_finishes_do_not_lose_measurements() {
     assert_eq!(
         recs.len(),
         40,
-        "forventede at alle 40 samtidige appends overlevede, fik {}",
+        "expected all 40 concurrent appends to survive, got {}",
         recs.len()
     );
     let mut got: Vec<i64> = recs
@@ -250,7 +251,7 @@ fn concurrent_finishes_do_not_lose_measurements() {
     for (i, v) in got.iter().enumerate() {
         assert_eq!(
             *v, i as i64,
-            "en maaling gik tabt eller blev dubleret: indeks {} = {}",
+            "a measurement was lost or duplicated: index {} = {}",
             i, v
         );
     }
@@ -258,9 +259,8 @@ fn concurrent_finishes_do_not_lose_measurements() {
 
 #[test]
 fn drains_itself_when_network_returns() {
-    // Brugeren der aldrig kalder flush_spool skal ogsaa faa sine data ud. Vi
-    // proever lige efter et vellykket kald - for saa VED vi at netvaerket er
-    // oppe.
+    // The user who never calls flush_spool must also get their data out. We try
+    // right after a successful call - because then we KNOW the network is up.
     let path = temp_spool("self-drain");
     let sp = Spool::new(&path);
     sp.append(&rec(vec![
@@ -286,21 +286,21 @@ fn drains_itself_when_network_returns() {
     t.done(DoneOpts::default().output_tokens(5));
     bw.flush();
 
-    // Selv-toemningen koerer inde i start-kaldets baggrundstraad, som selv
-    // fyrer mere baggrundsarbejde; flush venter paa dem der var registreret
-    // paa flush-tidspunktet, saa vi poller efter den observerbare bivirkning.
+    // The self-drain runs inside the start call's background thread, which
+    // itself fires more background work; flush waits for the ones registered at
+    // flush time, so we poll for the observable side effect.
     assert!(
         s.wait_for(
             || !s.calls_to("/v1/calls/complete", "POST").is_empty(),
             Duration::from_secs(3)
         ),
-        "spoolen toemte ikke sig selv efter et vellykket kald"
+        "the spool did not drain itself after a successful call"
     );
     assert!(
         s.wait_for(
             || !std::path::Path::new(&path).exists(),
             Duration::from_secs(3)
         ),
-        "spoolfilen skulle vaere vaek efter en selv-toemning"
+        "the spool file should be gone after a self-drain"
     );
 }

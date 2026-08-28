@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-func adviceSvar() map[string]any {
+func adviceReply() map[string]any {
 	return map[string]any{
 		"verdict": "run_batch", "p50_s": 1234.0, "p90_s": 5678.0, "p95_s": 9000.0,
 	}
@@ -38,7 +38,7 @@ func lastBody(t *testing.T, s *fakeServer, prefix, method string) map[string]any
 
 func TestCompletionCarriesAdviceAfterShouldBatch(t *testing.T) {
 	s := startFakeServer(t)
-	s.svar["/v1/should-i-batch"] = adviceSvar()
+	s.replies["/v1/should-i-batch"] = adviceReply()
 	bw := New(Options{BaseURL: s.URL, Timeout: 2 * time.Second, SpoolDisabled: true})
 
 	if !bw.ShouldBatch(context.Background(), "gpt-5.6-sol", Advice{MaxWait: "15m"}) {
@@ -83,7 +83,7 @@ func TestCompletionWithoutPriorAdviceCarriesNothing(t *testing.T) {
 
 func TestAdviceIsPerModel(t *testing.T) {
 	s := startFakeServer(t)
-	s.svar["/v1/should-i-batch"] = adviceSvar()
+	s.replies["/v1/should-i-batch"] = adviceReply()
 	bw := New(Options{BaseURL: s.URL, Timeout: 2 * time.Second, SpoolDisabled: true})
 
 	bw.ShouldBatch(context.Background(), "gpt-5.6-sol", Advice{MaxWait: "15m"})
@@ -101,7 +101,7 @@ func TestAdviceIsPerModel(t *testing.T) {
 
 func TestRunSyncGivesActedVerdictFalse(t *testing.T) {
 	s := startFakeServer(t)
-	s.svar["/v1/should-i-batch"] = map[string]any{
+	s.replies["/v1/should-i-batch"] = map[string]any{
 		"verdict": "run_sync", "p50_s": 12.0, "p90_s": 34.0,
 	}
 	bw := New(Options{BaseURL: s.URL, Timeout: 2 * time.Second, SpoolDisabled: true})
@@ -128,7 +128,7 @@ func TestRunSyncGivesActedVerdictFalse(t *testing.T) {
 
 func TestMissingPercentileIsDroppedNotInvented(t *testing.T) {
 	s := startFakeServer(t)
-	s.svar["/v1/should-i-batch"] = map[string]any{"verdict": "run_batch", "p50_s": 7.0}
+	s.replies["/v1/should-i-batch"] = map[string]any{"verdict": "run_batch", "p50_s": 7.0}
 	bw := New(Options{BaseURL: s.URL, Timeout: 2 * time.Second, SpoolDisabled: true})
 
 	bw.ShouldBatch(context.Background(), "gpt-5.6-sol", Advice{MaxWait: "15m"})
@@ -148,7 +148,7 @@ func TestMissingPercentileIsDroppedNotInvented(t *testing.T) {
 	}
 }
 
-func TestSekunderReadsUnitsElseNil(t *testing.T) {
+func TestSecondsReadsUnitsElseNil(t *testing.T) {
 	cases := []struct {
 		in   string
 		want any
@@ -157,16 +157,16 @@ func TestSekunderReadsUnitsElseNil(t *testing.T) {
 		{"45", 45.0}, {"", nil}, {"gibberish", nil},
 	}
 	for _, c := range cases {
-		if got := sekunder(c.in); got != c.want {
-			t.Fatalf("sekunder(%q) = %v, want %v", c.in, got, c.want)
+		if got := seconds(c.in); got != c.want {
+			t.Fatalf("seconds(%q) = %v, want %v", c.in, got, c.want)
 		}
 	}
 }
 
 func TestAdviceFieldsAreAllowlisted(t *testing.T) {
 	for _, f := range []string{"acted_verdict", "deadline_s", "quoted_p50_s", "quoted_p90_s"} {
-		if !TilladteFelter[f] {
-			t.Fatalf("%s is not on the allowlist - Rens would strip it", f)
+		if !AllowedFields[f] {
+			t.Fatalf("%s is not on the allowlist - Scrub would strip it", f)
 		}
 	}
 }

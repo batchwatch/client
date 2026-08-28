@@ -15,7 +15,7 @@ const idWait = 3 * time.Second
 // A Tracking is safe to Done() from any goroutine; Done() is idempotent.
 type Tracking struct {
 	bw          *Batchwatch
-	krop        map[string]any
+	payload     map[string]any
 	inputTokens *int
 	t0          time.Time
 
@@ -47,7 +47,7 @@ func newTracking(bw *Batchwatch, model string, opts TrackOpts) *Tracking {
 
 	t := &Tracking{
 		bw: bw,
-		krop: map[string]any{
+		payload: map[string]any{
 			"provider": provider,
 			"model":    model,
 			"mode":     mode,
@@ -71,14 +71,15 @@ func newTracking(bw *Batchwatch, model string, opts TrackOpts) *Tracking {
 func (t *Tracking) start() {
 	// Build the start body now, on the caller's goroutine, so the timestamp
 	// is the real submission time.
-	body := Rens(t.merge(map[string]any{
+	body := Scrub(t.merge(map[string]any{
 		"input_tokens": intOrNil(t.inputTokens),
 		"started_at":   iso(t.t0),
 	}))
 
+	idem := idemStart(body)
 	t.bw.background(func() {
 		defer close(t.idReady)
-		r, err := t.bw.call(context.Background(), "/v1/calls", "POST", body, 0)
+		r, err := t.bw.call(context.Background(), "/v1/calls", "POST", body, 0, idem)
 		if err != nil {
 			t.bw.onError(err)
 			return
@@ -139,8 +140,8 @@ func (t *Tracking) Done(opts DoneOpts) {
 
 	// Verdict-accuracy (#101): the latest advice for THIS model, attached to
 	// the completion. No advice -> empty map -> the fields are dropped.
-	model, _ := t.krop["model"].(string)
-	raadFelter := udfaldsfelter(t.bw.hentRaad(model))
+	model, _ := t.payload["model"].(string)
+	adviceFields := outcomeFields(t.bw.latestAdvice(model))
 
 	t.bw.background(func() {
 		// Wait briefly for the id from the start call.
@@ -160,10 +161,10 @@ func (t *Tracking) Done(opts DoneOpts) {
 			"ended_at":      iso(end),
 			"ttfb_ms":       intOrNil(opts.TTFBMs),
 		}
-		for k, v := range raadFelter {
+		for k, v := range adviceFields {
 			fullExtra[k] = v
 		}
-		full := Rens(t.merge(fullExtra))
+		full := Scrub(t.merge(fullExtra))
 
 		if id != "" {
 			patchBody := map[string]any{
@@ -172,11 +173,14 @@ func (t *Tracking) Done(opts DoneOpts) {
 				"ttfb_ms":       intOrNil(opts.TTFBMs),
 				"ended_at":      iso(end),
 			}
-			for k, v := range raadFelter {
+			for k, v := range adviceFields {
 				patchBody[k] = v
 			}
-			patch := Rens(patchBody)
-			_, err := t.bw.call(context.Background(), "/v1/calls/"+id, "PATCH", patch, 0)
+			patch := Scrub(patchBody)
+			// No idempotency key: PATCH /v1/calls/{id} is not one of the
+			// server's idempotent write routes (the id already addresses the
+			// row). A key here would imply protection the route does not give.
+			_, err := t.bw.call(context.Background(), "/v1/calls/"+id, "PATCH", patch, 0, "")
 			if err == nil {
 				return
 			}
@@ -190,7 +194,9 @@ func (t *Tracking) Done(opts DoneOpts) {
 		}
 
 		// The start call never landed. Send the whole measurement at once.
-		_, err := t.bw.call(context.Background(), "/v1/calls/complete", "POST", full, 0)
+		// The key is derived from the measurement, so a later spool replay of
+		// this record carries the SAME key and is deduped (#30).
+		_, err := t.bw.call(context.Background(), "/v1/calls/complete", "POST", full, 0, idemComplete([]Record{full}))
 		if err != nil {
 			t.bw.onError(err)
 			t.bw.spoolMeasurement(full)
@@ -207,10 +213,10 @@ func (t *Tracking) Failed(status string) {
 }
 
 // merge returns a copy of the base body with extra keys folded in. The caller
-// still passes the result through Rens.
+// still passes the result through Scrub.
 func (t *Tracking) merge(extra map[string]any) map[string]any {
-	out := make(map[string]any, len(t.krop)+len(extra))
-	for k, v := range t.krop {
+	out := make(map[string]any, len(t.payload)+len(extra))
+	for k, v := range t.payload {
 		out[k] = v
 	}
 	for k, v := range extra {

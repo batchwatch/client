@@ -1,13 +1,13 @@
 # -*- coding: utf-8 -*-
-"""Faelles testudstyr.
+"""Shared test fixtures.
 
-Testene koerer mod en RIGTIG HTTP-server paa loopback, ikke mod en
-monkeypatchet urllib. Vi tester at klienten opfoerer sig ordentligt paa
-netvaerket - saa skal netvaerket ogsaa vaere med.
+The tests run against a REAL HTTP server on loopback, not against a
+monkeypatched urllib. We test that the client behaves properly on the
+network - so the network should be part of it too.
 
-Alle servere binder til port 0. Portnumre er delt med alt andet paa
-maskinen, og en fast port ville goere testen flaky af grunde der intet har
-med batchwatch at goere.
+All servers bind to port 0. Port numbers are shared with everything else on
+the machine, and a fixed port would make the test flaky for reasons that
+have nothing to do with batchwatch.
 """
 from __future__ import annotations
 
@@ -23,54 +23,54 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 
-class FalskServer:
-    """En batchwatch-server der optager alt hvad den faar."""
+class FakeServer:
+    """A batchwatch server that records everything it receives."""
 
-    def __init__(self, svar=None, status=None):
-        self.kald = []                 # [{method, path, headers, body}]
-        self.raa = []                  # de raa bytes vi modtog
-        self.svar = svar or {}         # sti-praefiks -> krop
-        self.status = status or {}     # sti-praefiks -> statuskode
-        self._laas = threading.Lock()
+    def __init__(self, responses=None, statuses=None):
+        self.calls = []                # [{method, path, headers, body}]
+        self.raw = []                  # the raw bytes we received
+        self.responses = responses or {}   # path-prefix -> body
+        self.statuses = statuses or {}      # path-prefix -> status code
+        self._lock = threading.Lock()
 
-        optager = self
+        recorder = self
 
         class H(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
-            def _haandter(self, metode):
+            def _handle(self, method):
                 n = int(self.headers.get("content-length") or 0)
-                raa = self.rfile.read(n) if n else b""
+                raw = self.rfile.read(n) if n else b""
                 try:
-                    krop = json.loads(raa.decode("utf-8")) if raa else None
+                    body = json.loads(raw.decode("utf-8")) if raw else None
                 except ValueError:
-                    krop = None
-                with optager._laas:
-                    optager.kald.append({
-                        "method": metode, "path": self.path,
-                        "headers": {k.lower(): v for k, v in self.headers.items()}, "body": krop,
+                    body = None
+                with recorder._lock:
+                    recorder.calls.append({
+                        "method": method, "path": self.path,
+                        "headers": {k.lower(): v for k, v in self.headers.items()}, "body": body,
                     })
-                    optager.raa.append(raa)
-                sti = self.path.split("?")[0]
-                krop_ud, kode = optager._svar_for(sti, metode)
-                data = json.dumps(krop_ud).encode("utf-8")
-                self.send_response(kode)
+                    recorder.raw.append(raw)
+                path = self.path.split("?")[0]
+                out_body, code = recorder._response_for(path, method)
+                data = json.dumps(out_body).encode("utf-8")
+                self.send_response(code)
                 self.send_header("content-type", "application/json")
                 self.send_header("content-length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
 
             def do_GET(self):
-                self._haandter("GET")
+                self._handle("GET")
 
             def do_POST(self):
-                self._haandter("POST")
+                self._handle("POST")
 
             def do_PATCH(self):
-                self._haandter("PATCH")
+                self._handle("PATCH")
 
             def do_DELETE(self):
-                self._haandter("DELETE")
+                self._handle("DELETE")
 
             def log_message(self, *a):
                 pass
@@ -78,51 +78,50 @@ class FalskServer:
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
         self.port = self.srv.server_address[1]
         self.url = "http://127.0.0.1:%d" % self.port
-        self.traad = threading.Thread(target=self.srv.serve_forever, daemon=True)
-        self.traad.start()
+        self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
+        self.thread.start()
 
-    def _svar_for(self, sti, metode):
-        for praefiks, krop in self.svar.items():
-            if sti.startswith(praefiks):
-                return krop, self.status.get(praefiks, 200)
-        if sti.startswith("/v1/calls/complete"):
-            n = len(self.kald[-1]["body"] or []) if self.kald else 0
+    def _response_for(self, path, method):
+        for prefix, body in self.responses.items():
+            if path.startswith(prefix):
+                return body, self.statuses.get(prefix, 200)
+        if path.startswith("/v1/calls/complete"):
+            n = len(self.calls[-1]["body"] or []) if self.calls else 0
             return {"accepted": n, "rejected": 0, "ids": [], "errors": []}, 201
-        if sti == "/v1/calls" and metode == "POST":
+        if path == "/v1/calls" and method == "POST":
             return {"id": "c_test0000000000000001", "recorded_at": 0}, 201
-        if sti.startswith("/v1/calls/"):
-            return {"id": sti.rsplit("/", 1)[-1], "duration_s": 1,
+        if path.startswith("/v1/calls/"):
+            return {"id": path.rsplit("/", 1)[-1], "duration_s": 1,
                     "status": "completed"}, 200
         return {"verdict": "run_batch"}, 200
 
-    def kald_til(self, praefiks, metode=None):
-        with self._laas:
-            return [k for k in self.kald
-                    if k["path"].startswith(praefiks)
-                    and (metode is None or k["method"] == metode)]
+    def calls_to(self, prefix, method=None):
+        with self._lock:
+            return [k for k in self.calls
+                    if k["path"].startswith(prefix)
+                    and (method is None or k["method"] == method)]
 
-    def alt_vi_modtog(self):
-        """Alt: stier, headere og kroppe, som een streng."""
-        with self._laas:
-            dele = []
-            for k, r in zip(self.kald, self.raa):
-                dele.append(k["path"])
-                dele.append(json.dumps(k["headers"]))
-                dele.append(r.decode("utf-8", "replace"))
-            return "\n".join(dele)
+    def everything_received(self):
+        """Everything: paths, headers and bodies, as one string."""
+        with self._lock:
+            parts = []
+            for k, r in zip(self.calls, self.raw):
+                parts.append(k["path"])
+                parts.append(json.dumps(k["headers"]))
+                parts.append(r.decode("utf-8", "replace"))
+            return "\n".join(parts)
 
-    def luk(self):
+    def close(self):
         self.srv.shutdown()
         self.srv.server_close()
 
 
-class SortHul:
-    """Lytter, men svarer aldrig. Til at bevise at timeouten holder.
+class BlackHole:
+    """Listens, but never answers. To prove that the timeout holds.
 
-    En lukket port giver 'connection refused' med det samme og tester
-    dermed ikke timeouten - kun fejlhaandteringen. Her accepterer vi
-    aldrig forbindelsen, saa klienten sidder og venter indtil den selv
-    giver op.
+    A closed port gives 'connection refused' immediately and therefore does
+    not test the timeout - only the error handling. Here we never accept the
+    connection, so the client sits and waits until it gives up on its own.
     """
 
     def __init__(self):
@@ -132,12 +131,12 @@ class SortHul:
         self.port = self.s.getsockname()[1]
         self.url = "http://127.0.0.1:%d" % self.port
 
-    def luk(self):
+    def close(self):
         self.s.close()
 
 
-def lukket_port():
-    """En port ingen lytter paa. Giver oejeblikkelig connection refused."""
+def closed_port():
+    """A port nobody listens on. Gives immediate connection refused."""
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.bind(("127.0.0.1", 0))
     port = s.getsockname()[1]
@@ -147,36 +146,37 @@ def lukket_port():
 
 @pytest.fixture
 def server():
-    s = FalskServer()
+    s = FakeServer()
     try:
         yield s
     finally:
-        s.luk()
+        s.close()
 
 
 @pytest.fixture
-def sorthul():
-    h = SortHul()
+def black_hole():
+    h = BlackHole()
     try:
         yield h
     finally:
-        h.luk()
+        h.close()
 
 
 @pytest.fixture(autouse=True)
-def rene_omgivelser(monkeypatch, tmp_path):
-    """Ingen test maa afhaenge af udviklerens egne miljoevariabler.
+def clean_environment(monkeypatch, tmp_path):
+    """No test may depend on the developer's own environment variables.
 
-    BATCHWATCH_SPOOL peges paa testens egen mappe: standardstien ligger i
-    systemets temp-mappe, og en test maa aldrig skrive i den fil en rigtig
-    pipeline paa maskinen ogsaa bruger.
+    BATCHWATCH_SPOOL is pointed at the test's own directory: the default
+    path lives in the system temp directory, and a test must never write to
+    the file a real pipeline on the machine also uses.
     """
-    for navn in ("BATCHWATCH_TOKEN", "BATCHWATCH_URL", "BATCHWATCH_TIMEOUT"):
-        monkeypatch.delenv(navn, raising=False)
+    for name in ("BATCHWATCH_TOKEN", "BATCHWATCH_URL", "BATCHWATCH_TIMEOUT"):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("BATCHWATCH_SPOOL", str(tmp_path / "spool.jsonl"))
 
-    # Afslutningen venter paa start-kaldets id. Tre sekunder er rigtigt i
-    # drift og spild i en testkoersel - serverne her svarer paa mikrosekunder,
-    # og dem der aldrig svarer skal vi netop ikke vente paa.
+    # The completion waits for the start call's id. Three seconds is right in
+    # production and wasteful in a test run - the servers here answer in
+    # microseconds, and the ones that never answer are exactly what we must
+    # not wait for.
     import batchwatch.client as C
-    monkeypatch.setattr(C, "ID_VENT_S", 0.5)
+    monkeypatch.setattr(C, "ID_WAIT_S", 0.5)

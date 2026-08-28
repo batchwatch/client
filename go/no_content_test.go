@@ -17,8 +17,8 @@ import (
 )
 
 const (
-	secretPrompt     = "SECRET-PROMPT-kundens-journal-cpr-0101781234"
-	secretCompletion = "SECRET-COMPLETION-diagnosen-er-fortrolig"
+	secretPrompt     = "SECRET-PROMPT-patient-record-ssn-0101781234"
+	secretCompletion = "SECRET-COMPLETION-the-diagnosis-is-confidential"
 )
 
 func TestNoPromptOrCompletionLeavesTheMachine(t *testing.T) {
@@ -69,16 +69,16 @@ func TestBodyContainsOnlyAllowlistedFields(t *testing.T) {
 			continue // e.g. an array body on /complete; checked elsewhere
 		}
 		for name := range obj {
-			if !TilladteFelter[name] {
+			if !AllowedFields[name] {
 				t.Fatalf("field %q was sent to %s but is not on the allowlist", name, c.Path)
 			}
 		}
 	}
 }
 
-func TestRensDropsEverythingOutsideTheList(t *testing.T) {
+func TestScrubDropsEverythingOutsideTheList(t *testing.T) {
 	// The unit test on the barrier itself.
-	got := Rens(map[string]any{
+	got := Scrub(map[string]any{
 		"model":        "m",
 		"prompt":       secretPrompt,
 		"messages":     []any{map[string]any{"content": secretCompletion}},
@@ -86,7 +86,7 @@ func TestRensDropsEverythingOutsideTheList(t *testing.T) {
 	})
 	want := map[string]any{"model": "m", "input_tokens": 5}
 	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("Rens let something through: got %v, want %v", got, want)
+		t.Fatalf("Scrub let something through: got %v, want %v", got, want)
 	}
 }
 
@@ -139,7 +139,7 @@ func TestOutputTokensZeroIsSentAsZero(t *testing.T) {
 
 func TestAdviceOmitsOutputTokensWhenNotGiven(t *testing.T) {
 	s := startFakeServer(t)
-	s.svar["/v1/should-i-batch"] = map[string]any{"verdict": "run_batch"}
+	s.replies["/v1/should-i-batch"] = map[string]any{"verdict": "run_batch"}
 
 	bw := New(Options{BaseURL: s.URL, Timeout: 2 * time.Second, SpoolDisabled: true})
 	ctx := context.Background()

@@ -3,12 +3,12 @@ package dev.batchwatch.tests;
 import java.util.List;
 
 /**
- * Koerer alle tre testsuiter og samler resultatet.
+ * Runs all test suites and gathers the result.
  *
- * <p>Brug:  java -cp out dev.batchwatch.tests.RunAll
+ * <p>Usage:  java -cp out dev.batchwatch.tests.RunAll
  *
- * <p>Slutter med exit-kode 0 kun hvis ALLE suiter er groenne, saa den kan
- * bruges direkte i en {@code &&}-kaede eller et CI-trin.
+ * <p>Exits with code 0 only if ALL suites are green, so it can be used directly
+ * in an {@code &&} chain or a CI step.
  */
 public final class RunAll {
 
@@ -16,22 +16,23 @@ public final class RunAll {
     }
 
     public static void main(String[] args) {
-        List<Harness> suiter = List.of(
+        List<Harness> suites = List.of(
                 TestFailOpen.suite(),
                 TestNoContent.suite(),
                 TestSpool.suite(),
-                TestVerdictAccuracy.suite());
+                TestVerdictAccuracy.suite(),
+                TestIdempotency.suite());
 
-        int fejlet = 0;
-        int bestaaet = 0;
+        int failed = 0;
+        int passed = 0;
         int asserts = 0;
-        for (Harness h : suiter) {
-            int kode = h.run();
-            fejlet += h.fejletAntal();
-            bestaaet += h.bestaaetAntal();
-            asserts += h.assertAntal();
-            if (kode != 0) {
-                for (String f : h.fejlListe()) {
+        for (Harness h : suites) {
+            int code = h.run();
+            failed += h.failedCount();
+            passed += h.passedCount();
+            asserts += h.assertsCount();
+            if (code != 0) {
+                for (String f : h.failureList()) {
                     System.out.println("  ! " + f);
                 }
             }
@@ -39,11 +40,11 @@ public final class RunAll {
 
         System.out.println();
         System.out.println("================================");
-        System.out.printf("I ALT: %d bestaaet, %d fejlet, %d asserts%s%n",
-                bestaaet, fejlet, asserts,
-                fejlet == 0 ? " - ALT BESTAAET" : "");
+        System.out.printf("TOTAL: %d passed, %d failed, %d asserts%s%n",
+                passed, failed, asserts,
+                failed == 0 ? " - ALL PASSED" : "");
         System.out.println("================================");
 
-        System.exit(fejlet == 0 ? 0 : 1);
+        System.exit(failed == 0 ? 0 : 1);
     }
 }

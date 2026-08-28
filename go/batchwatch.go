@@ -44,23 +44,22 @@ import (
 )
 
 // Version of the client, sent in the user-agent.
-const Version = "0.1.0"
+const Version = "0.2.0"
 
 // spoolInterval is the most often we try to drain the spool ourselves.
 const spoolInterval = 60 * time.Second
 
-// TilladteFelter (allowed fields) are the only keys that may leave the
-// machine. Everything else does not exist in the body. The test
-// no_content_test.go pins this list.
+// AllowedFields are the only keys that may leave the machine. Everything else
+// does not exist in the body. The test no_content_test.go pins this list.
 //
-// This is the Go twin of _rens / rens; the same seven-plus-source allowlist as
-// the Python and TypeScript clients.
+// This is the Go twin of Scrub; the same seven-plus-source allowlist as the
+// Python and TypeScript clients.
 //
 // The last four (acted_verdict, deadline_s, quoted_p50_s, quoted_p90_s) are the
 // verdict-accuracy measurement (#101): the advice we ourselves gave, attached
 // to the later completion so the SERVER can compare its measured duration to
 // what we quoted. All numbers and a decision we made - no new PII.
-var TilladteFelter = map[string]bool{
+var AllowedFields = map[string]bool{
 	"provider": true, "model": true, "mode": true, "endpoint": true,
 	"requests": true, "input_tokens": true, "output_tokens": true,
 	"started_at": true, "ended_at": true, "status": true,
@@ -69,54 +68,54 @@ var TilladteFelter = map[string]bool{
 	"quoted_p50_s": true, "quoted_p90_s": true,
 }
 
-// raad (advice) is the advice we gave for one model, kept for the later
+// modelAdvice is the advice we gave for one model, kept for the later
 // completion (#101).
-type raad struct {
+type modelAdvice struct {
 	actedVerdict bool
 	deadlineS    any // float64 seconds, or nil if we could not parse maxWait
 	quotedP50S   any // float64, or nil if the server did not quote it
 	quotedP90S   any
 }
 
-// sekunder translates a maxWait into seconds, or nil if we cannot read it.
+// seconds translates a maxWait into seconds, or nil if we cannot read it.
 //
 // The caller usually writes "15m", "1h", "30s" or "2d" - the same language
 // /v1/should-i-batch itself accepts. A bare number is read as seconds. If we
 // cannot read it we send nothing rather than a guess (rule #30).
-func sekunder(maxWait string) any {
+func seconds(maxWait string) any {
 	s := strings.ToLower(strings.TrimSpace(maxWait))
 	if s == "" {
 		return nil
 	}
-	faktor := map[byte]float64{'s': 1, 'm': 60, 'h': 3600, 'd': 86400}
-	tal := s
+	factor := map[byte]float64{'s': 1, 'm': 60, 'h': 3600, 'd': 86400}
+	numPart := s
 	mult := 1.0
-	if m, ok := faktor[s[len(s)-1]]; ok {
-		tal = s[:len(s)-1]
+	if m, ok := factor[s[len(s)-1]]; ok {
+		numPart = s[:len(s)-1]
 		mult = m
 	}
-	f, err := strconv.ParseFloat(strings.TrimSpace(tal), 64)
+	f, err := strconv.ParseFloat(strings.TrimSpace(numPart), 64)
 	if err != nil {
 		return nil
 	}
 	return f * mult
 }
 
-// tal reads a numeric field from a server response as a float64, or nil if it
-// is absent or not a number - so a missing percentile is omitted, never a
+// numOrNil reads a numeric field from a server response as a float64, or nil if
+// it is absent or not a number - so a missing percentile is omitted, never a
 // fabricated zero (rule #30).
-func tal(v any) any {
+func numOrNil(v any) any {
 	if f, ok := v.(float64); ok {
 		return f
 	}
 	return nil
 }
 
-// udfaldsfelter returns the fields from a stored advice that may be attached to
+// outcomeFields returns the fields from a stored advice that may be attached to
 // a completion (#101). Only non-nil values are included: a missing percentile
 // or deadline is DROPPED - we never invent a zero (rule #30). With no advice
 // the result is empty, so nothing is attached.
-func udfaldsfelter(r *raad) map[string]any {
+func outcomeFields(r *modelAdvice) map[string]any {
 	out := map[string]any{}
 	if r == nil {
 		return out
@@ -139,15 +138,15 @@ func udfaldsfelter(r *raad) map[string]any {
 // measurement and absence is not.
 func Int(i int) *int { return &i }
 
-// Rens (scrub) drops everything that is not on the allowlist.
+// Scrub drops everything that is not on the allowlist.
 //
 // This is the last stop before the network. Even though no public method
 // accepts free text, THIS function is the place to point at when someone asks
 // how we know a prompt cannot escape.
-func Rens(krop map[string]any) map[string]any {
-	out := make(map[string]any, len(krop))
-	for k, v := range krop {
-		if TilladteFelter[k] {
+func Scrub(body map[string]any) map[string]any {
+	out := make(map[string]any, len(body))
+	for k, v := range body {
+		if AllowedFields[k] {
 			out[k] = v
 		}
 	}
@@ -198,13 +197,13 @@ type Batchwatch struct {
 	spoolLast time.Time
 	spoolBusy bool
 
-	// raadMu guards raadene, the last advice per model (#101). When
+	// adviceMu guards adviceByModel, the last advice per model (#101). When
 	// ShouldBatch answers we record here what we recommended plus the quoted
 	// percentiles, so the NEXT completion of the same model can attach them.
 	// The correlation is a documented approximation: last-advice-per-model,
 	// not per-job.
-	raadMu  sync.Mutex
-	raadene map[string]*raad
+	adviceMu      sync.Mutex
+	adviceByModel map[string]*modelAdvice
 }
 
 func envDefault(name, fallback string) string {
@@ -214,7 +213,7 @@ func envDefault(name, fallback string) string {
 	return fallback
 }
 
-func standardSpool() string {
+func defaultSpoolPath() string {
 	if v, ok := os.LookupEnv("BATCHWATCH_SPOOL"); ok {
 		return v // an empty string turns spooling off (handled by caller)
 	}
@@ -280,7 +279,7 @@ func New(opts Options) *Batchwatch {
 		// Only reach for the default when the caller did not explicitly pass
 		// an empty Spool AND disable. An empty Options{} gets the default;
 		// pass SpoolDisabled to turn it off.
-		spoolPath = standardSpool()
+		spoolPath = defaultSpoolPath()
 	}
 
 	// Without a token, /v1/calls/complete cannot accept anything, so a spool
@@ -294,11 +293,18 @@ func New(opts Options) *Batchwatch {
 	return bw
 }
 
-// -------------------------------------------------------------------- kerne
+// --------------------------------------------------------------------- core
 
 // call makes one HTTP call. It returns an error on failure - only the public
 // methods swallow.
-func (bw *Batchwatch) call(ctx context.Context, path, method string, body any, timeout time.Duration) (map[string]any, error) {
+//
+// idem is an optional Idempotency-Key. On the write routes (/v1/calls and
+// /v1/calls/complete) it lets the server dedup a resend: the same body plus
+// the same key writes the measurement once, however many times a
+// die-and-reflush sends it (#30). The key is derived from the record (see
+// idemStart / idemComplete), so the replay carries byte-for-byte the same key
+// as the first attempt. Empty means no header.
+func (bw *Batchwatch) call(ctx context.Context, path, method string, body any, timeout time.Duration, idem string) (map[string]any, error) {
 	if timeout <= 0 {
 		timeout = bw.Timeout
 	}
@@ -325,6 +331,9 @@ func (bw *Batchwatch) call(ctx context.Context, path, method string, body any, t
 	}
 	if bw.Token != "" {
 		req.Header.Set("authorization", "Bearer "+bw.Token)
+	}
+	if idem != "" {
+		req.Header.Set("idempotency-key", idem)
 	}
 
 	resp, err := bw.http.Do(req)
@@ -379,7 +388,7 @@ func (bw *Batchwatch) Flush() {
 	bw.wg.Wait()
 }
 
-// ---------------------------------------------------------------- beslutning
+// ----------------------------------------------------------------- decision
 
 // WaitNow reports what the queue is doing right now, or nil if we cannot say.
 func (bw *Batchwatch) WaitNow(ctx context.Context, model string, provider, mode string) map[string]any {
@@ -393,7 +402,7 @@ func (bw *Batchwatch) WaitNow(ctx context.Context, model string, provider, mode 
 	q.Set("provider", provider)
 	q.Set("model", model)
 	q.Set("mode", mode)
-	r, err := bw.call(ctx, "/v1/wait?"+q.Encode(), "GET", nil, 0)
+	r, err := bw.call(ctx, "/v1/wait?"+q.Encode(), "GET", nil, 0, "")
 	if err != nil {
 		bw.onError(err)
 		return nil
@@ -458,7 +467,7 @@ func (bw *Batchwatch) AdviceResult(ctx context.Context, model string, a Advice) 
 	if a.MaxWait != "" {
 		q.Set("max_wait", a.MaxWait)
 	}
-	r, err := bw.call(ctx, "/v1/should-i-batch?"+q.Encode(), "GET", nil, 0)
+	r, err := bw.call(ctx, "/v1/should-i-batch?"+q.Encode(), "GET", nil, 0, "")
 	if err != nil {
 		bw.onError(err)
 		return nil
@@ -477,48 +486,48 @@ func (bw *Batchwatch) ShouldBatch(ctx context.Context, model string, a Advice) b
 	if r == nil {
 		return a.Fallback
 	}
-	var svar bool
+	var batch bool
 	switch r["verdict"] {
 	case "run_batch":
-		svar = true
+		batch = true
 	case "run_sync", "batch_at":
-		svar = false
+		batch = false
 	default:
-		svar = a.Fallback
+		batch = a.Fallback
 	}
-	bw.huskRaad(model, svar, a.MaxWait, r)
-	return svar
+	bw.recordAdvice(model, batch, a.MaxWait, r)
+	return batch
 }
 
-// huskRaad records the advice we just gave for THIS model (#101). Only numbers
-// and our own decision land here - no caller data. The quoted percentiles come
-// from the server response; if one is missing we store nil and simply do not
-// attach it (rule #30: no invented zero).
-func (bw *Batchwatch) huskRaad(model string, actedVerdict bool, maxWait string, svar map[string]any) {
-	r := &raad{
+// recordAdvice records the advice we just gave for THIS model (#101). Only
+// numbers and our own decision land here - no caller data. The quoted
+// percentiles come from the server response; if one is missing we store nil and
+// simply do not attach it (rule #30: no invented zero).
+func (bw *Batchwatch) recordAdvice(model string, actedVerdict bool, maxWait string, resp map[string]any) {
+	r := &modelAdvice{
 		actedVerdict: actedVerdict,
-		deadlineS:    sekunder(maxWait),
-		quotedP50S:   tal(svar["p50_s"]),
-		quotedP90S:   tal(svar["p90_s"]),
+		deadlineS:    seconds(maxWait),
+		quotedP50S:   numOrNil(resp["p50_s"]),
+		quotedP90S:   numOrNil(resp["p90_s"]),
 	}
-	bw.raadMu.Lock()
-	if bw.raadene == nil {
-		bw.raadene = map[string]*raad{}
+	bw.adviceMu.Lock()
+	if bw.adviceByModel == nil {
+		bw.adviceByModel = map[string]*modelAdvice{}
 	}
-	bw.raadene[model] = r
-	bw.raadMu.Unlock()
+	bw.adviceByModel[model] = r
+	bw.adviceMu.Unlock()
 }
 
-// hentRaad returns the most recent advice for a model, or nil. The
+// latestAdvice returns the most recent advice for a model, or nil. The
 // approximation is last-advice-per-model: the newest ShouldBatch attaches to
 // the next completion of the same model.
-func (bw *Batchwatch) hentRaad(model string) *raad {
-	bw.raadMu.Lock()
-	defer bw.raadMu.Unlock()
-	return bw.raadene[model]
+func (bw *Batchwatch) latestAdvice(model string) *modelAdvice {
+	bw.adviceMu.Lock()
+	defer bw.adviceMu.Unlock()
+	return bw.adviceByModel[model]
 }
 
-// ------------------------------------------------------------------- maaling
+// --------------------------------------------------------------- measurement
 
 // TrackOpts configure a measurement. InputTokens is a *int so an unknown
 // count stays null on the wire.
@@ -577,7 +586,11 @@ func (bw *Batchwatch) FlushSpool(ctx context.Context, timeout time.Duration) int
 		}
 		group := rest[:n]
 		rest = rest[n:]
-		r, err := bw.call(ctx, "/v1/calls/complete", "POST", group, timeout)
+		// The key is derived from the group itself: a reflush after a crash
+		// re-chunks the records identically (the spool preserves order), so
+		// the same request carries the same key and the server dedups the
+		// double-write (#30).
+		r, err := bw.call(ctx, "/v1/calls/complete", "POST", group, timeout, idemComplete(group))
 		if err != nil {
 			bw.onError(err)
 			// The failed group stays with the rest.
@@ -625,12 +638,59 @@ func (bw *Batchwatch) maybeDrainSpool(ctx context.Context) {
 }
 
 // spoolMeasurement stores a FINISHED measurement that could not be delivered.
-func (bw *Batchwatch) spoolMeasurement(krop map[string]any) {
+func (bw *Batchwatch) spoolMeasurement(body map[string]any) {
 	if bw.Spool != nil {
-		bw.Spool.Append(krop)
+		bw.Spool.Append(body)
 	}
 }
 
 func iso(t time.Time) string {
 	return t.UTC().Format("2006-01-02T15:04:05Z")
+}
+
+// ---------------------------------------------------------------- idempotency
+//
+// The die-and-reflush problem: the process dies with a completed measurement
+// on disk, restarts and replays it. If the first attempt already reached the
+// server, the replay must NOT count the same job twice - a duplicate row drags
+// the percentiles (the whole product) toward the slow tail, because the slow
+// calls are exactly the ones that time out and get resent.
+//
+// The fix is an Idempotency-Key the server dedups on. The rule that makes it
+// work: the key is DERIVED FROM THE RECORD, deterministically, so the replay
+// reconstructs byte-for-byte the same key as the first attempt. A fresh key at
+// send time (a UUID per call) would give the replay a DIFFERENT key, the server
+// would see two different keys, and nothing would dedup. The key is a pure
+// function of the measurement content - the record IS its own persisted key
+// material, carried on the spooled line without a schema change.
+//
+// The scheme mirrors backfill.py's send(): a readable, namespaced string built
+// from the identifying fields, printable ASCII with no control chars, so the
+// server's key contract (non-empty, <=255 chars, no control chars) holds.
+
+// str returns a body field as a string, or "" if it is absent/not a string.
+func str(m map[string]any, k string) string {
+	if v, ok := m[k].(string); ok {
+		return v
+	}
+	return ""
+}
+
+// idemStart is the per-record key for POST /v1/calls (the start call).
+func idemStart(body map[string]any) string {
+	return "bw-start-" + str(body, "provider") + "-" + str(body, "model") +
+		"-" + str(body, "started_at")
+}
+
+// idemComplete is the per-request key for POST /v1/calls/complete. Derived from
+// the chunk being sent, exactly like backfill.py: a single record is a chunk of
+// one. A reflush of the SAME records re-chunks them identically, so the same
+// request carries the same key.
+func idemComplete(group []Record) string {
+	if len(group) == 0 {
+		return ""
+	}
+	first, last := group[0], group[len(group)-1]
+	return "bw-complete-" + str(first, "provider") + "-" + str(first, "started_at") +
+		"-" + strconv.Itoa(len(group)) + "-" + str(last, "ended_at")
 }

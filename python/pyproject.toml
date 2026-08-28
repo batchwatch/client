@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "batchwatch"
-version = "0.1.0"
+version = "0.2.0"
 description = "Client for batchwatch.dev - measure queue time on LLM batch APIs without ever blocking your job"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -18,8 +18,8 @@ classifiers = [
   "Programming Language :: Python :: 3",
   "Topic :: System :: Monitoring",
 ]
-# Med vilje tom. Standardbiblioteket kan det hele, og en klient man skal
-# installere afhaengigheder for at proeve, bliver ikke proevet.
+# Intentionally empty. The standard library does it all, and a client you
+# have to install dependencies for just to try, does not get tried.
 dependencies = []
 
 [project.urls]

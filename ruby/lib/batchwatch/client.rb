@@ -2,31 +2,30 @@
 
 # batchwatch client.
 #
-# To regler former denne fil.
+# Two rules shape this file.
 #
-# **Den fejler aldrig opad.** Er batchwatch nede, langsom eller i stykker,
-# maa kalderens batch-job ikke maerke det. Hvert netvaerkskald sker paa en
-# baggrundstraad med en kort timeout, og hver fejl bliver slugt og logget paa
-# DEBUG. Den eneste undtagelse der nogensinde forlader dette modul er
-# kalderens egen.
+# **It never fails upward.** If batchwatch is down, slow, or broken, the
+# caller's batch job must not notice. Every network call runs on a background
+# thread with a short timeout, and every error is swallowed and logged at
+# DEBUG. The only exception that ever leaves this module is the caller's own.
 #
-# **Den sender aldrig indhold.** Prompts, svar, systemprompter, tool-kald,
-# filnavne - intet af det. Kroppen bygges fra en fast tilladelsesliste af
-# felter: provider, model, mode, endpoint, request-antal, tokental og
-# tidsstempler. Der er intet felt at putte tekst i, per konstruktion.
+# **It never sends content.** Prompts, completions, system prompts, tool
+# calls, file names - none of it. The body is built from a fixed allowlist of
+# fields: provider, model, mode, endpoint, request count, token counts and
+# timestamps. There is no field to put text in, by construction.
 #
 #     require "batchwatch"
 #
-#     bw = Batchwatch::Client.new(token: "tk_...")   # token er valgfri
+#     bw = Batchwatch::Client.new(token: "tk_...")   # token is optional
 #
-#     # 1) foer du sender: hoerer det her til i koeen?
+#     # 1) before you submit: does this belong in the queue?
 #     if bw.should_batch("gpt-5.6-sol", max_wait: "15m")
 #       job = client.batches.create(...)
 #     else
 #       answer = client.chat.completions.create(...)
 #     end
 #
-#     # 2) maal det
+#     # 2) measure it
 #     bw.track("gpt-5.6-sol", input_tokens: 9720) do |t|
 #       # ...
 #       t.done(output_tokens: 4519)
@@ -40,106 +39,150 @@ require "time"
 require_relative "spool"
 
 module Batchwatch
-  VERSION = "0.1.0"
+  VERSION = "0.2.0"
 
-  # Hvor ofte vi hoejst proever at toemme spoolen af os selv.
+  # How often, at most, we try to drain the spool on our own.
   SPOOL_INTERVAL_S = 60.0
 
-  # Hvor laenge afslutningen venter paa at start-kaldets id lander. Kun
-  # baggrundstraaden venter - kalderen er for laengst videre.
-  ID_VENT_S = 3.0
+  # How long completion waits for the start call's id to land. Only the
+  # background thread waits - the caller is long gone.
+  ID_WAIT_S = 3.0
 
-  # Feltnavne der maa forlade maskinen. Alt andet findes ikke i kroppen.
-  # Testen test_no_content.rb holder listen fast. Samme felter som
-  # Python-, Go-, TypeScript- og .NET-klienterne.
+  # Field names allowed to leave the machine. Everything else is not in the
+  # body. The test test_no_content.rb pins this list. Same fields as the
+  # Python, Go, TypeScript and .NET clients.
   #
-  # De fire sidste (acted_verdict, deadline_s, quoted_p50_s, quoted_p90_s) er
-  # udfaldsmaalingen (#101): raadet vi selv gav, haeftet paa den senere
-  # afslutning saa SERVEREN kan sammenholde sin egen maalte varighed med hvad
-  # vi lovede. Alt er tal og en beslutning vi selv traf - ingen ny PII.
-  TILLADTE_FELTER = %w[
+  # The last four (acted_verdict, deadline_s, quoted_p50_s, quoted_p90_s) are
+  # the outcome measurement (#101): the advice we gave ourselves, attached to
+  # the later completion so the SERVER can compare its own measured duration
+  # with what we promised. All of it is numbers and a decision we made
+  # ourselves - no new PII.
+  ALLOWED_FIELDS = %w[
     provider model mode endpoint requests
     input_tokens output_tokens started_at ended_at
     status ttfb_ms source
     acted_verdict deadline_s quoted_p50_s quoted_p90_s
   ].freeze
 
-  def self.standard_url
+  def self.default_url
     ENV["BATCHWATCH_URL"] || "https://batchwatch.dev"
   end
 
-  def self.standard_timeout
+  def self.default_timeout
     (ENV["BATCHWATCH_TIMEOUT"] || "2.0").to_f
   end
 
-  def self.standard_spool
+  def self.default_spool
     v = ENV["BATCHWATCH_SPOOL"]
     unless v.nil?
-      # Tom streng slaar spoolen fra.
+      # An empty string turns the spool off.
       return v.empty? ? nil : v
     end
     File.join(Dir.tmpdir, "batchwatch-spool.jsonl")
   end
 
-  # Fjern alt der ikke staar paa tilladelseslisten.
+  # Drop everything not on the allowlist.
   #
-  # Sidste stop foer netvaerket. Selv om ingen offentlig metode tager imod
-  # fritekst, skal DENNE funktion vaere det sted man kan pege paa naar nogen
-  # spoerger "hvordan ved I at en prompt ikke kan slippe ud".
-  def self.rens(krop)
-    krop.each_with_object({}) do |(k, v), ud|
-      ud[k.to_s] = v if TILLADTE_FELTER.include?(k.to_s)
+  # The last stop before the network. Even though no public method accepts free
+  # text, THIS function is the place you can point to when someone asks "how do
+  # you know a prompt cannot get out".
+  def self.sanitize(body)
+    body.each_with_object({}) do |(k, v), out|
+      out[k.to_s] = v if ALLOWED_FIELDS.include?(k.to_s)
     end
   end
 
-  def self.iso(tid)
-    tid.utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+  def self.iso(time)
+    time.utc.strftime("%Y-%m-%dT%H:%M:%SZ")
   end
 
-  # Oversaet et max_wait til sekunder, eller nil hvis vi ikke kan tyde det.
+  # ---------------------------------------------------------- idempotency (#30)
   #
-  # Kalderen skriver typisk "15m", "1h", "30s" eller "2d" - samme sprog som
-  # /v1/should-i-batch selv tager imod. Et blankt tal laeses som sekunder. Kan
-  # vi ikke tyde det, sender vi hellere nil end et gaet (regel #30).
-  def self.sekunder(max_wait)
+  # The die-and-reflush problem: the process dies with a completed measurement
+  # on disk, restarts, and replays it. If the first attempt already reached the
+  # server, the replay must NOT count the same job twice - a duplicate row drags
+  # the percentiles (the whole product) toward the slow tail, because the slow
+  # calls are exactly the ones that time out and get resent.
+  #
+  # The fix is an Idempotency-Key that the server dedupes on. The rule that
+  # makes it work: the key IS DERIVED FROM THE MEASUREMENT, deterministically,
+  # so the replay reconstructs exactly the same key as the first attempt. A
+  # fresh key at send time (a UUID per call) would give the replay a DIFFERENT
+  # key, and nothing would be deduped. The key is a pure function of the
+  # measurement's content - the record IS its own stored key material.
+  #
+  # The scheme follows backfill.py's send(): a readable, named string built from
+  # the identifying fields; printable ASCII with no control characters.
+
+  def self.idem_field(body, key)
+    v = body[key] || body[key.to_sym]
+    v.nil? ? "" : v.to_s
+  end
+  private_class_method :idem_field
+
+  # Per-record key for POST /v1/calls (the start call).
+  def self.idem_start(body)
+    "bw-start-#{idem_field(body, 'provider')}-#{idem_field(body, 'model')}-" \
+      "#{idem_field(body, 'started_at')}"
+  end
+
+  # Per-request key for POST /v1/calls/complete. Derived from the group being
+  # sent, exactly like backfill.py: a single record is just a group of one.
+  # A replay of the SAME records chunks them identically (the spool preserves
+  # the order), so the same request carries the same key.
+  def self.idem_complete(group)
+    return nil if group.nil? || group.empty?
+
+    first = group.first
+    last = group.last
+    "bw-complete-#{idem_field(first, 'provider')}-#{idem_field(first, 'started_at')}-" \
+      "#{group.length}-#{idem_field(last, 'ended_at')}"
+  end
+
+  # Translate a max_wait into seconds, or nil if we cannot make sense of it.
+  #
+  # The caller typically writes "15m", "1h", "30s" or "2d" - the same language
+  # /v1/should-i-batch itself accepts. A bare number is read as seconds. If we
+  # cannot parse it, we send nil rather than a guess (rule #30).
+  def self.seconds(max_wait)
     return nil if max_wait.nil?
     return max_wait.to_f if max_wait.is_a?(Numeric)
 
     s = max_wait.to_s.strip.downcase
     return nil if s.empty?
 
-    faktor = { "s" => 1.0, "m" => 60.0, "h" => 3600.0, "d" => 86_400.0 }
-    enhed = s[-1]
-    if faktor.key?(enhed)
-      tal = s[0..-2]
-      mult = faktor[enhed]
+    factor = { "s" => 1.0, "m" => 60.0, "h" => 3600.0, "d" => 86_400.0 }
+    unit = s[-1]
+    if factor.key?(unit)
+      num = s[0..-2]
+      mult = factor[unit]
     else
-      tal = s
+      num = s
       mult = 1.0
     end
-    tal = tal.strip
-    return nil unless tal.match?(/\A-?\d+(\.\d+)?\z/)
+    num = num.strip
+    return nil unless num.match?(/\A-?\d+(\.\d+)?\z/)
 
-    tal.to_f * mult
+    num.to_f * mult
   end
 
-  # De felter fra et gemt raad der maa haeftes paa en afslutning (#101).
+  # The fields from a stored advice that may be attached to a completion (#101).
   #
-  # Kun ikke-nil vaerdier kommer med: mangler en percentil eller en frist,
-  # UDELADES feltet helt - vi opfinder ikke et nul (regel #30). Uden raad
-  # overhovedet er resultatet en tom hash, saa ingenting haeftes paa.
-  def self.udfaldsfelter(raad)
-    return {} if raad.nil?
+  # Only non-nil values come along: if a percentile or a deadline is missing,
+  # the field is OMITTED entirely - we do not invent a zero (rule #30). With no
+  # advice at all the result is an empty hash, so nothing is attached.
+  def self.outcome_fields(advice)
+    return {} if advice.nil?
 
-    ud = { "acted_verdict" => raad["acted_verdict"] }
-    %w[deadline_s quoted_p50_s quoted_p90_s].each do |navn|
-      ud[navn] = raad[navn] unless raad[navn].nil?
+    out = { "acted_verdict" => advice["acted_verdict"] }
+    %w[deadline_s quoted_p50_s quoted_p90_s].each do |name|
+      out[name] = advice[name] unless advice[name].nil?
     end
-    ud
+    out
   end
 
-  # En ikke-2xx-svar. Naar aldrig kalderen af en offentlig metode - kun den
-  # valgfri debug-logger.
+  # A non-2xx response. Never reaches the caller of a public method - only the
+  # optional debug logger.
   class HTTPError < StandardError
     attr_reader :status, :body
 
@@ -150,18 +193,18 @@ module Batchwatch
     end
   end
 
-  # Klienten. Hver afsendelse er ikke-blokerende og fejler aabent.
+  # The client. Every submission is non-blocking and fails open.
   #
   # Args:
-  #   token: API-noegle. Falder tilbage til $BATCHWATCH_TOKEN. Valgfri til
-  #     maaling, paakraevet for at genafspille en spool.
-  #   base_url: Default $BATCHWATCH_URL eller https://batchwatch.dev
-  #   timeout: Sekunder pr. HTTP-kald. Default $BATCHWATCH_TIMEOUT eller 2.0.
-  #   enabled: false goer hvert netvaerkskald til en no-op.
-  #   spool: Sti til spoolfilen, nil for at slaa fra. Default $BATCHWATCH_SPOOL
-  #     eller en fil i temp-mappen. Spooling er inaktiv uden token, fordi
-  #     genafspilnings-ruten kraever en.
-  #   logger: Valgfri logger. Alle slugte fejl gaar til logger.debug.
+  #   token: API key. Falls back to $BATCHWATCH_TOKEN. Optional for
+  #     measurement, required to replay a spool.
+  #   base_url: Default $BATCHWATCH_URL or https://batchwatch.dev
+  #   timeout: Seconds per HTTP call. Default $BATCHWATCH_TIMEOUT or 2.0.
+  #   enabled: false turns every network call into a no-op.
+  #   spool: Path to the spool file, nil to turn it off. Default
+  #     $BATCHWATCH_SPOOL or a file in the temp directory. Spooling is inactive
+  #     without a token, because the replay route requires one.
+  #   logger: Optional logger. All swallowed errors go to logger.debug.
   class Client
     attr_reader :token, :base, :timeout, :enabled, :spool
 
@@ -171,189 +214,197 @@ module Batchwatch
     def initialize(token: nil, base_url: nil, timeout: nil, enabled: true,
                    spool: UNSET, logger: nil)
       @token = token || ENV["BATCHWATCH_TOKEN"]
-      @base = (base_url || Batchwatch.standard_url).sub(%r{/+\z}, "")
-      @timeout = timeout.nil? ? Batchwatch.standard_timeout : timeout
+      @base = (base_url || Batchwatch.default_url).sub(%r{/+\z}, "")
+      @timeout = timeout.nil? ? Batchwatch.default_timeout : timeout
       @enabled = enabled
       @logger = logger
-      @traade = []
-      @traade_laas = Mutex.new
+      @threads = []
+      @threads_lock = Mutex.new
 
-      sti = spool.equal?(UNSET) ? Batchwatch.standard_spool : spool
-      # Uden noegle kan /v1/calls/complete ikke tage imod, saa en spoolfil
-      # ville aldrig kunne sendes. Saa lader vi vaere med at skrive den.
-      @spool = (sti && @token) ? Spool.new(sti, logger: logger) : nil
-      if sti && !@token
-        debug("batchwatch: ingen token - spool slaaet fra " \
-              "(/v1/calls/complete kraever en noegle)")
+      path = spool.equal?(UNSET) ? Batchwatch.default_spool : spool
+      # Without a key /v1/calls/complete cannot accept it, so a spool file could
+      # never be sent. So we do not write it.
+      @spool = (path && @token) ? Spool.new(path, logger: logger) : nil
+      if path && !@token
+        debug("batchwatch: no token - spool disabled " \
+              "(/v1/calls/complete requires a key)")
       end
-      @spool_sidst = 0.0
-      @spool_laas = Mutex.new
-      # Sidste raad pr. model (#101). Naar should_batch svarer, gemmer vi her
-      # hvad vi anbefalede + de citerede percentiler, saa den NAESTE afslutning
-      # for samme model kan haefte dem paa. Korrelationen er en dokumenteret
-      # tilnaermelse: seneste-raad-pr-model, ikke pr-job.
-      @raad = {}
-      @raad_laas = Mutex.new
+      @spool_last = 0.0
+      @spool_lock = Mutex.new
+      # Last advice per model (#101). When should_batch answers, we store here
+      # what we recommended + the quoted percentiles, so the NEXT completion for
+      # the same model can attach them. The correlation is a documented
+      # approximation: latest-advice-per-model, not per-job.
+      @advice = {}
+      @advice_lock = Mutex.new
     end
 
-    # ---------------------------------------------------------------- kerne
+    # ----------------------------------------------------------------- core
 
-    # Eet HTTP-kald. Kaster ved fejl - kun offentlige metoder sluger.
-    def kald(sti, metode: "GET", krop: nil, timeout: nil)
-      uri = URI.parse(@base + sti)
-      frist = timeout || @timeout
+    # One HTTP call. Raises on error - only public methods swallow.
+    #
+    # +idem+ is an optional Idempotency-Key. On the write routes (/v1/calls and
+    # /v1/calls/complete) it lets the server dedupe a resend: the same body +
+    # the same key writes the measurement once, no matter how many times a
+    # die-and-reflush sends it (#30). The key is derived from the measurement,
+    # so the replay carries the same key as the first attempt. nil = no header.
+    def call(path, method: "GET", body: nil, timeout: nil, idem: nil)
+      uri = URI.parse(@base + path)
+      deadline = timeout || @timeout
 
-      req_klasse = case metode
-                   when "GET" then Net::HTTP::Get
-                   when "POST" then Net::HTTP::Post
-                   when "PATCH" then Net::HTTP::Patch
-                   else raise ArgumentError, "ukendt metode #{metode}"
-                   end
-      req = req_klasse.new(uri)
+      req_class = case method
+                  when "GET" then Net::HTTP::Get
+                  when "POST" then Net::HTTP::Post
+                  when "PATCH" then Net::HTTP::Patch
+                  else raise ArgumentError, "unknown method #{method}"
+                  end
+      req = req_class.new(uri)
       req["user-agent"] = "batchwatch-ruby/#{VERSION}"
-      unless krop.nil?
+      unless body.nil?
         req["content-type"] = "application/json"
-        req.body = JSON.generate(krop)
+        req.body = JSON.generate(body)
       end
       req["authorization"] = "Bearer #{@token}" if @token
+      req["idempotency-key"] = idem if idem && !idem.empty?
 
       http = Net::HTTP.new(uri.host, uri.port)
       http.use_ssl = (uri.scheme == "https")
-      # Baade opkoblings- og laese-timeout, saa en server der accepterer men
-      # aldrig svarer ikke kan holde os fanget laengere end fristen.
-      http.open_timeout = frist
-      http.read_timeout = frist
+      # Both the connect and the read timeout, so a server that accepts but
+      # never answers cannot hold us longer than the deadline.
+      http.open_timeout = deadline
+      http.read_timeout = deadline
 
       res = http.request(req)
-      kode = res.code.to_i
-      raa = res.body || ""
-      raise HTTPError.new(kode, raa) if kode < 200 || kode >= 300
+      code = res.code.to_i
+      raw = res.body || ""
+      raise HTTPError.new(code, raw) if code < 200 || code >= 300
 
-      raa.strip.empty? ? nil : JSON.parse(raa)
+      raw.strip.empty? ? nil : JSON.parse(raw)
     end
 
-    # Koer paa en baggrundstraad. Fejl bliver slugt - dette maa aldrig tage
-    # kalderens eget kald ned med sig.
-    def i_baggrunden(&blok)
+    # Run on a background thread. Errors are swallowed - this must never take
+    # the caller's own call down with it.
+    def in_background(&block)
       return nil unless @enabled
 
       t = Thread.new do
         begin
-          blok.call
+          block.call
         rescue HTTPError => e
           debug("batchwatch #{e.status}: #{e.body}")
         rescue StandardError => e
-          debug("batchwatch utilgaengelig: #{e}")
+          debug("batchwatch unavailable: #{e}")
         end
       end
-      # Ryd op i traade der er faerdige, saa listen ikke vokser uden ende i en
-      # langtidskoerende proces.
-      @traade_laas.synchronize do
-        @traade.reject! { |x| !x.alive? }
-        @traade << t
+      # Clean up finished threads, so the list does not grow without bound in a
+      # long-running process.
+      @threads_lock.synchronize do
+        @threads.reject! { |x| !x.alive? }
+        @threads << t
       end
       t
     end
 
-    # Vent paa udestaaende afsendelser. Kald det foer processen slutter.
+    # Wait for outstanding submissions. Call it before the process exits.
     def flush(timeout: 5.0)
-      frist = monotonic + timeout
-      snapshot = @traade_laas.synchronize { @traade.dup }
+      deadline = monotonic + timeout
+      snapshot = @threads_lock.synchronize { @threads.dup }
       snapshot.each do |t|
-        rest = frist - monotonic
+        rest = deadline - monotonic
         t.join(rest > 0 ? rest : 0)
       end
-      @traade_laas.synchronize { @traade.reject! { |t| !t.alive? } }
-      @traade_laas.synchronize { @traade.empty? }
+      @threads_lock.synchronize { @threads.reject! { |t| !t.alive? } }
+      @threads_lock.synchronize { @threads.empty? }
     end
 
-    # ---------------------------------------------------------- beslutning
+    # ---------------------------------------------------------- decision
 
-    # Hvad koeen laver lige nu, eller nil hvis vi ikke kan sige det.
+    # What the queue is doing right now, or nil if we cannot say.
     def wait_now(model, provider: "openai", mode: "batch")
       q = URI.encode_www_form(provider: provider, model: model, mode: mode)
-      r = kald("/v1/wait?#{q}")
+      r = call("/v1/wait?#{q}")
       return nil if !r || r["verdict"] == "insufficient_data"
 
       r
     rescue StandardError => e
-      debug("batchwatch wait fejlede: #{e}")
+      debug("batchwatch wait failed: #{e}")
       nil
     end
 
-    # Hele dommen. Returnerer nil hvis vi ikke kan svare.
+    # The whole verdict. Returns nil if we cannot answer.
     #
-    # output_tokens er som regel UKENDT paa dette tidspunkt - modellen
-    # bestemmer dem. Defaulten er derfor nil, ikke nul. At sende nul ville faa
-    # serveren til at regne besparelsen paa nul output, og output koster fem
-    # til seks gange saa meget som input: svaret ville vaere systematisk for
-    # lavt, uden at nogen kan se det. Kender du et loft, saa send max_tokens.
+    # output_tokens is usually UNKNOWN at this point - the model decides them.
+    # The default is therefore nil, not zero. Sending zero would make the
+    # server compute the saving on zero output, and output costs five to six
+    # times as much as input: the answer would be systematically too low,
+    # without anyone seeing it. If you know a ceiling, pass max_tokens.
     def advice(model, max_wait: nil, provider: "openai",
                input_tokens: nil, output_tokens: nil, max_tokens: nil,
                risk: "p90")
       q = { "provider" => provider, "model" => model, "risk" => risk }
       { "input_tokens" => input_tokens, "output_tokens" => output_tokens,
-        "max_tokens" => max_tokens }.each do |navn, vaerdi|
-        q[navn] = vaerdi.to_i unless vaerdi.nil?
+        "max_tokens" => max_tokens }.each do |name, value|
+        q[name] = value.to_i unless value.nil?
       end
       q["max_wait"] = max_wait unless max_wait.nil?
-      kald("/v1/should-i-batch?#{URI.encode_www_form(q)}")
+      call("/v1/should-i-batch?#{URI.encode_www_form(q)}")
     rescue StandardError => e
-      debug("batchwatch advice fejlede: #{e}")
+      debug("batchwatch advice failed: #{e}")
       nil
     end
 
-    # true/false. Ved enhver tvivl faar du din default tilbage.
+    # true/false. On any doubt you get your default back.
     #
-    # Vi gaetter aldrig paa kalderens vegne: kan vi ikke svare, faar kalderen
-    # sin egen forudbestemte vaerdi. Defaulten er false - "koer det synkront" -
-    # som er den sikre maade at tage fejl paa, for et synkront kald koster bare
-    # mere, mens en uventet otte-timers koe kan tage et produkt ned.
+    # We never guess on the caller's behalf: if we cannot answer, the caller
+    # gets their own predetermined value. The default is false - "run it
+    # synchronously" - which is the safe way to be wrong, because a synchronous
+    # call just costs more, while an unexpected eight-hour queue can take a
+    # product down.
     def should_batch(model, max_wait: nil, default: false, **kw)
       r = advice(model, max_wait: max_wait, **kw)
       return default unless r
 
-      svar = case r["verdict"]
-             when "run_batch" then true
-             when "run_sync", "batch_at" then false
-             else default
-             end
-      husk_raad(model, svar, max_wait, r)
-      svar
+      answer = case r["verdict"]
+               when "run_batch" then true
+               when "run_sync", "batch_at" then false
+               else default
+               end
+      remember_advice(model, answer, max_wait, r)
+      answer
     end
 
-    # Gem det raad vi lige gav for DENNE model (#101). Kun tal og vores egen
-    # beslutning ender her - intet brugerdata. De citerede percentiler tages
-    # fra serverens svar; mangler et af dem, gemmer vi nil og haefter det
-    # simpelthen ikke paa (regel #30: intet opfundet 0).
-    def husk_raad(model, acted_verdict, max_wait, svar)
-      tal = ->(v) { v.is_a?(Numeric) ? v.to_f : nil }
-      raad = {
+    # Store the advice we just gave for THIS model (#101). Only numbers and our
+    # own decision end up here - no user data. The quoted percentiles are taken
+    # from the server's response; if one of them is missing, we store nil and
+    # simply do not attach it (rule #30: nothing invented as 0).
+    def remember_advice(model, acted_verdict, max_wait, answer)
+      num = ->(v) { v.is_a?(Numeric) ? v.to_f : nil }
+      advice = {
         "acted_verdict" => acted_verdict,
-        "deadline_s" => Batchwatch.sekunder(max_wait),
-        "quoted_p50_s" => tal.call(svar["p50_s"]),
-        "quoted_p90_s" => tal.call(svar["p90_s"])
+        "deadline_s" => Batchwatch.seconds(max_wait),
+        "quoted_p50_s" => num.call(answer["p50_s"]),
+        "quoted_p90_s" => num.call(answer["p90_s"])
       }
-      @raad_laas.synchronize { @raad[model] = raad }
+      @advice_lock.synchronize { @advice[model] = advice }
     end
 
-    # Det seneste raad for en model, eller nil. Tilnaermelsen er
-    # seneste-raad-pr-model: det nyeste should_batch haefter paa den naeste
-    # afslutning af samme model.
-    def hent_raad(model)
-      @raad_laas.synchronize { @raad[model] }
+    # The latest advice for a model, or nil. The approximation is
+    # latest-advice-per-model: the newest should_batch attaches to the next
+    # completion of the same model.
+    def get_advice(model)
+      @advice_lock.synchronize { @advice[model] }
     end
 
-    # ------------------------------------------------------------- maaling
+    # ------------------------------------------------------------- measurement
 
-    # Maal eet kald. Afsendelsen sker i baggrunden.
+    # Measure one call. The submission happens in the background.
     #
-    # Ingen undtagelse fra batchwatch naar nogensinde kalderen. En undtagelse
-    # fra kalderens egen blok optages som "failed" og kastes videre uroert.
+    # No exception from batchwatch ever reaches the caller. An exception from
+    # the caller's own block is recorded as "failed" and re-raised untouched.
     #
-    # Med en blok fungerer den som Python-kontekstmanageren: den lukker
-    # maalingen for dig, ogsaa paa fejl-stien. Uden blok returneres sporingen,
-    # og du kalder selv done().
+    # With a block it acts like the Python context manager: it closes the
+    # measurement for you, including on the error path. Without a block it
+    # returns the tracking handle and you call done() yourself.
     def track(model, provider: "openai", mode: "batch", requests: 1,
               input_tokens: nil, endpoint: nil)
       t = Tracking.new(self, provider, model, mode, requests, input_tokens,
@@ -364,75 +415,80 @@ module Batchwatch
       begin
         yield t
       rescue Exception # rubocop:disable Lint/RescueException
-        # Alt - ogsaa Interrupt/SignalException - optages som failed og kastes
-        # videre uroert. Vi sluger vores egne fejl, aldrig kalderens.
+        # Everything - including Interrupt/SignalException - is recorded as
+        # failed and re-raised untouched. We swallow our own errors, never the
+        # caller's.
         t.done(status: "failed")
         raise
       else
-        t.done unless t.afsluttet?
+        t.done unless t.finished?
       end
     end
 
     # --------------------------------------------------------------- spool
 
-    # Send alt der venter paa disken. Returnerer antallet accepteret.
+    # Send everything waiting on disk. Returns the number accepted.
     #
-    # Synkron og sikker at kalde fra en shutdown-hook. Kaster aldrig. Poster
-    # serveren afviser som ugyldige droppes - de bliver aldrig gyldige - og
-    # antallet logges.
+    # Synchronous and safe to call from a shutdown hook. Never raises. Records
+    # the server rejects as invalid are dropped - they will never become valid
+    # - and the count is logged.
     def flush_spool(timeout: nil)
       return 0 if !@spool || !@enabled
 
-      poster = @spool.take
-      return 0 if poster.empty?
+      records = @spool.take
+      return 0 if records.empty?
 
-      sendt = 0
-      rest = poster.dup
+      sent = 0
+      rest = records.dup
       until rest.empty?
-        gruppe = rest.shift(MAX_BATCH)
+        group = rest.shift(MAX_BATCH)
         begin
-          r = kald("/v1/calls/complete", metode: "POST", krop: gruppe,
-                                         timeout: timeout || [@timeout, 10.0].max)
+          # The key is derived from the group itself: a replay after a crash
+          # chunks the records identically (the spool preserves the order), so
+          # the key is the same and the server dedupes the double write (#30).
+          r = call("/v1/calls/complete", method: "POST", body: group,
+                                         timeout: timeout || [@timeout, 10.0].max,
+                                         idem: Batchwatch.idem_complete(group))
         rescue StandardError => e
-          debug("batchwatch: spool kunne ikke sendes: #{e}")
-          # Gruppen der fejlede bliver liggende sammen med resten.
-          @spool.keep(gruppe + rest)
-          return sendt
+          debug("batchwatch: spool could not be sent: #{e}")
+          # The group that failed stays put along with the rest.
+          @spool.keep(group + rest)
+          return sent
         end
-        sendt += (r || {}).fetch("accepted", 0)
-        afvist = (r || {}).fetch("rejected", 0)
-        if afvist && afvist > 0
-          debug("batchwatch: #{afvist} spoolede maalinger blev afvist og er droppet")
+        sent += (r || {}).fetch("accepted", 0)
+        rejected = (r || {}).fetch("rejected", 0)
+        if rejected && rejected > 0
+          debug("batchwatch: #{rejected} spooled measurements were rejected and dropped")
         end
       end
       @spool.keep([])
-      debug("batchwatch: #{sendt} spoolede maalinger sendt")
-      sendt
+      debug("batchwatch: #{sent} spooled measurements sent")
+      sent
     end
 
-    # Kaldes fra baggrundstraaden EFTER et vellykket kald - saa ved vi at
-    # netvaerket er oppe lige nu, og vi undgaar at hamre paa en server der
-    # alligevel ikke svarer.
-    def maaske_toem_spool
+    # Called from the background thread AFTER a successful call - so we know the
+    # network is up right now, and we avoid hammering a server that is not
+    # answering anyway.
+    def maybe_flush_spool
       return unless @spool
 
-      nu = monotonic
-      @spool_laas.synchronize do
-        return if nu - @spool_sidst < SPOOL_INTERVAL_S
+      now = monotonic
+      @spool_lock.synchronize do
+        return if now - @spool_last < SPOOL_INTERVAL_S
 
-        @spool_sidst = nu
+        @spool_last = now
       end
       flush_spool
     rescue StandardError => e
-      debug("batchwatch: spooltoemning fejlede: #{e}")
+      debug("batchwatch: spool drain failed: #{e}")
     end
 
-    # Gem en FAERDIG maaling der ikke kunne afleveres.
-    def spool_maaling(krop)
+    # Store a COMPLETED measurement that could not be delivered.
+    def spool_measurement(body)
       if @spool
-        @spool.append(krop)
+        @spool.append(body)
       else
-        debug("batchwatch: maalingen gik tabt (ingen spool)")
+        debug("batchwatch: the measurement was lost (no spool)")
       end
     end
 
@@ -442,49 +498,51 @@ module Batchwatch
       Process.clock_gettime(Process::CLOCK_MONOTONIC)
     end
 
-    def debug(besked)
-      @logger&.debug(besked)
+    def debug(msg)
+      @logger&.debug(msg)
     end
   end
 
-  # Haandtag for een maaling i luften. Returneres af track().
+  # Handle for one measurement in flight. Returned by track().
   class Tracking
     attr_reader :id
 
     def initialize(bw, provider, model, mode, requests, input_tokens, endpoint)
       @bw = bw
-      @krop = { "provider" => provider, "model" => model, "mode" => mode,
+      @body = { "provider" => provider, "model" => model, "mode" => mode,
                 "requests" => requests, "endpoint" => endpoint }
       @input_tokens = input_tokens
       @id = nil
       @t0 = Time.now
-      @afsluttet = false
-      @laas = Mutex.new
-      @id_klar = false
+      @finished = false
+      @lock = Mutex.new
+      @id_ready = false
       @id_cond = ConditionVariable.new
     end
 
-    def afsluttet?
-      @laas.synchronize { @afsluttet }
+    def finished?
+      @lock.synchronize { @finished }
     end
 
     def start
-      krop = @krop.dup
-      krop["input_tokens"] = @input_tokens
-      krop["started_at"] = Batchwatch.iso(@t0)
+      body = @body.dup
+      body["input_tokens"] = @input_tokens
+      body["started_at"] = Batchwatch.iso(@t0)
 
-      @bw.i_baggrunden do
+      start_body = Batchwatch.sanitize(body)
+      @bw.in_background do
         begin
-          r = @bw.kald("/v1/calls", metode: "POST", krop: Batchwatch.rens(krop))
-          @laas.synchronize do
+          r = @bw.call("/v1/calls", method: "POST", body: start_body,
+                                    idem: Batchwatch.idem_start(start_body))
+          @lock.synchronize do
             @id = r && r["id"]
-            @id_klar = true
+            @id_ready = true
             @id_cond.broadcast
           end
-          @bw.maaske_toem_spool if r
+          @bw.maybe_flush_spool if r
         rescue StandardError
-          @laas.synchronize do
-            @id_klar = true
+          @lock.synchronize do
+            @id_ready = true
             @id_cond.broadcast
           end
           raise
@@ -492,94 +550,99 @@ module Batchwatch
       end
     end
 
-    # Opdater tokentallet naar det foerst kendes efter afsendelsen.
+    # Update the token count when it is only known after submission.
     def started(input_tokens: nil)
       @input_tokens = input_tokens unless input_tokens.nil?
     end
 
-    # Luk maalingen.
+    # Close the measurement.
     #
-    # output_tokens forbliver nil naar du ikke kender dem. Den defaultes aldrig
-    # til nul: nul er en maaling, fravaer er ikke, og serveren prissaetter dem
-    # forskelligt med vilje.
+    # output_tokens stays nil when you do not know it. It is never defaulted to
+    # zero: zero is a measurement, absence is not, and the server prices them
+    # differently on purpose.
     def done(output_tokens: nil, status: "completed", ttfb_ms: nil)
-      @laas.synchronize do
-        return if @afsluttet
+      @lock.synchronize do
+        return if @finished
 
-        @afsluttet = true
+        @finished = true
       end
-      slut = Time.now
+      ended = Time.now
 
-      # Udfaldsmaalingen (#101): det seneste raad for DENNE model, haeftet paa
-      # afslutningen. Intet raad -> tom hash -> felterne udelades helt.
-      raad = Batchwatch.udfaldsfelter(@bw.hent_raad(@krop["model"]))
+      # The outcome measurement (#101): the latest advice for THIS model,
+      # attached to the completion. No advice -> empty hash -> the fields are
+      # omitted entirely.
+      advice = Batchwatch.outcome_fields(@bw.get_advice(@body["model"]))
 
-      @bw.i_baggrunden do
-        # Vent kort paa at id'et lander fra start-kaldet.
-        vent_paa_id
-        id = @laas.synchronize { @id }
+      @bw.in_background do
+        # Wait briefly for the id to land from the start call.
+        wait_for_id
+        id = @lock.synchronize { @id }
 
-        fuld = @krop.dup
-        fuld.merge!("input_tokens" => @input_tokens,
+        full = @body.dup
+        full.merge!("input_tokens" => @input_tokens,
                     "output_tokens" => output_tokens, "status" => status,
                     "started_at" => Batchwatch.iso(@t0),
-                    "ended_at" => Batchwatch.iso(slut))
-        fuld["ttfb_ms"] = ttfb_ms unless ttfb_ms.nil?
-        fuld.merge!(raad)
+                    "ended_at" => Batchwatch.iso(ended))
+        full["ttfb_ms"] = ttfb_ms unless ttfb_ms.nil?
+        full.merge!(advice)
 
         if id
           begin
-            @bw.kald("/v1/calls/#{id}", metode: "PATCH", krop: Batchwatch.rens(
+            @bw.call("/v1/calls/#{id}", method: "PATCH", body: Batchwatch.sanitize(
               { "status" => status, "output_tokens" => output_tokens,
-                "ttfb_ms" => ttfb_ms, "ended_at" => Batchwatch.iso(slut) }.merge(raad)
+                "ttfb_ms" => ttfb_ms, "ended_at" => Batchwatch.iso(ended) }.merge(advice)
             ))
             next
           rescue StandardError
-            # Serveren har allerede starten. En spoolet genindsendelse kan
-            # derfor give en dublet hvis PATCH'en naaede frem alligevel - valgt
-            # med vilje: en dublet kan ses i datasaettet, en tabt maaling kan
-            # ikke.
-            @bw.spool_maaling(Batchwatch.rens(fuld))
+            # The server already has the start. A spooled resend can therefore
+            # produce a duplicate if the PATCH reached the server anyway -
+            # chosen on purpose: a duplicate can be seen in the dataset, a lost
+            # measurement cannot.
+            @bw.spool_measurement(Batchwatch.sanitize(full))
             next
           end
         end
 
-        # Start-kaldet naaede aldrig frem. Send hele maalingen paa een gang i
-        # stedet for at tabe den.
+        # The start call never reached the server. Send the whole measurement
+        # in one go instead of losing it. The key is derived from the
+        # measurement, so a later spool replay of exactly this record carries
+        # the SAME key and is deduped (#30).
+        cleaned = Batchwatch.sanitize(full)
         begin
-          @bw.kald("/v1/calls/complete", metode: "POST", krop: Batchwatch.rens(fuld))
+          @bw.call("/v1/calls/complete", method: "POST", body: cleaned,
+                                         idem: Batchwatch.idem_complete([cleaned]))
         rescue StandardError
-          @bw.spool_maaling(Batchwatch.rens(fuld))
+          @bw.spool_measurement(cleaned)
         end
       end
     end
 
-    # Optag jobbet som ikke-faerdigt. En uafsluttet ventetid er ikke en ventetid.
+    # Record the job as not-completed. An unfinished wait is not a wait.
     def failed(status: "failed")
       done(status: status)
     end
 
     private
 
-    def vent_paa_id
-      frist = Process.clock_gettime(Process::CLOCK_MONOTONIC) + ID_VENT_S
-      @laas.synchronize do
-        until @id_klar
-          rest = frist - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    def wait_for_id
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + ID_WAIT_S
+      @lock.synchronize do
+        until @id_ready
+          rest = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
           break if rest <= 0
 
-          @id_cond.wait(@laas, rest)
+          @id_cond.wait(@lock, rest)
         end
       end
     end
   end
 
-  @standard = nil
-  @standard_laas = Mutex.new
+  @default = nil
+  @default_lock = Mutex.new
 
-  # Genvej der bruger en delt standard-klient, til at komme hurtigt i gang.
+  # Shortcut that uses a shared default client, to get started quickly.
   def self.track(model, **kw, &blk)
-    @standard_laas.synchronize { @standard ||= Client.new }
-    @standard.track(model, **kw, &blk)
+    @default_lock.synchronize { @default ||= Client.new }
+    @default.track(model, **kw, &blk)
   end
 end

@@ -1,8 +1,8 @@
-// Tilladelseslisten, `rens`, `iso` og default-vaerdier fra miljoevariabler.
+// The allowlist, `strip`, `iso` and env-variable defaults.
 //
-// De ligger samlet her fordi baade client og spool deler nogle af dem
-// (`MAX_BATCH`/`MAX_BYTES`) - een modul undgaar en cirkulaer afhaengighed,
-// praecis som `fields.rs` i Rust-klienten og `Fields.java` i Java-klienten.
+// They live together here because both client and spool share some of them
+// (`MAX_BATCH`/`MAX_BYTES`) - one module avoids a circular dependency, exactly
+// like `fields.rs` in the Rust client and `Fields.java` in the Java client.
 #ifndef BATCHWATCH_FIELDS_HPP
 #define BATCHWATCH_FIELDS_HPP
 
@@ -16,72 +16,99 @@
 namespace batchwatch {
 namespace fields {
 
-// Klientens version, sendt i user-agent.
+// The client version, sent in the user-agent.
 extern const char* const VERSION;
 
-// Hvor ofte vi hoejst proever at toemme spoolen af os selv (sekunder).
+// How often at most we try to drain the spool on our own (seconds).
 constexpr double SPOOL_INTERVAL_S = 60.0;
 
-// Hvor laenge afslutningen venter paa at start-kaldets id lander (sekunder).
-// Kun baggrundstraaden venter - kalderen er for laengst videre.
+// How long the completion waits for the start call's id to land (seconds).
+// Only the background thread waits - the caller is long gone.
 constexpr double ID_WAIT_S = 3.0;
 
-// Serverens loft paa een POST /v1/calls/complete.
+// The server's cap on one POST /v1/calls/complete.
 constexpr std::size_t MAX_BATCH = 500;
 
-// Loft paa spoolfilen. Er batchwatch nede i en uge, skal en travl pipeline
-// ikke fylde brugerens disk op. Naar loftet er naaet, tabes maalingen - og det
-// er det rigtige valg: hans maskine er ikke vores lager.
+// Cap on the spool file. If batchwatch is down for a week, a busy pipeline
+// must not fill the user's disk. When the cap is reached, the measurement is
+// dropped - and that is the right choice: his machine is not our storage.
 constexpr std::uint64_t MAX_BYTES = 5ULL * 1024 * 1024;
 
-// Feltnavne der maa forlade maskinen. Alt andet findes ikke i kroppen. Testen
-// no_content pinner listen fast. Samme felter som Python-, Go-, Rust-, Java-,
-// TypeScript- og .NET-klienterne.
+// Field names that may leave the machine. Everything else does not exist in the
+// body. The no_content test pins the list. Same fields as the Python, Go, Rust,
+// Java, TypeScript and .NET clients.
 //
-// De fire sidste (acted_verdict, deadline_s, quoted_p50_s, quoted_p90_s) er
-// udfaldsmaalingen (#101): raadet vi selv gav, haeftet paa den senere afslutning
-// saa SERVEREN kan sammenholde sin egen maalte varighed med hvad vi lovede. Alt
-// er tal og en beslutning vi selv traf - ingen ny PII.
+// The last four (acted_verdict, deadline_s, quoted_p50_s, quoted_p90_s) are the
+// outcome measurement (#101): the advice we gave ourselves, attached to the
+// later completion so the SERVER can compare its own measured duration with what
+// we promised. Everything is numbers and a decision we made ourselves - no new
+// PII.
 extern const char* const ALLOWED_FIELDS[16];
 
-// Er `name` paa tilladelseslisten?
+// Is `name` on the allowlist?
 bool is_allowed(const std::string& name);
 
-// Oversaet et max_wait til sekunder. Returnerer true + saetter `out` hvis vi kan
-// tyde det; false hvis ikke (og saa haefter kalderen ingen deadline_s paa).
+// Translate a max_wait into seconds. Returns true + sets `out` if we can parse
+// it; false if not (and then the caller attaches no deadline_s).
 //
-// Kalderen skriver typisk "15m", "1h", "30s" eller "2d" - samme sprog som
-// /v1/should-i-batch selv tager imod. Et blankt tal laeses som sekunder. Kan vi
-// ikke tyde det, siger vi false hellere end at gaette (regel #30).
-bool sekunder(const std::string& max_wait, double& out);
+// The caller typically writes "15m", "1h", "30s" or "2d" - the same language
+// /v1/should-i-batch itself accepts. A bare number is read as seconds. If we
+// cannot parse it, we say false rather than guess (rule #30).
+bool parse_seconds(const std::string& max_wait, double& out);
 
-// Fjern alt der ikke staar paa tilladelseslisten.
+// Remove everything not on the allowlist.
 //
-// Sidste stop foer netvaerket. Selv om ingen offentlig metode tager imod
-// fritekst, skal DENNE funktion vaere det sted man kan pege paa naar nogen
-// spoerger "hvordan ved I at en prompt ikke kan slippe ud". Raekkefoelgen
-// bevares, saa en `null` aldrig forsvinder undervejs.
-json::Pairs rens(json::Pairs krop);
+// The last stop before the network. Even though no public method accepts free
+// text, THIS function must be the place one can point at when someone asks
+// "how do you know a prompt cannot escape". The order is preserved, so a `null`
+// never disappears along the way.
+json::Pairs strip(json::Pairs body);
 
-// ISO-8601 UTC, sekundoploesning med et efterstillet `Z` - som de andre
-// klienter. `ts` er sekunder siden epoch (float).
+// ISO-8601 UTC, second resolution with a trailing `Z` - like the other
+// clients. `ts` is seconds since the epoch (float).
 std::string iso(double ts);
 
-// Nuvaerende tid som sekunder siden epoch (float).
+// -------------------------------------------------------------- idempotency (#30)
+//
+// The die-and-reflush problem: the process dies with a finished measurement on
+// disk, starts again and replays it. If the first attempt already arrived, the
+// replay must NOT count the same job twice - a duplicate row drags the
+// percentiles (the whole product) toward the slow tail, because the slow calls
+// are exactly the ones that time out and get sent again.
+//
+// The fix is an Idempotency-Key the server dedups on. The rule that makes it
+// work: the key is DERIVED FROM THE MEASUREMENT, deterministically, so the
+// replay reconstructs exactly the same key as the first attempt. A fresh key at
+// send time (a UUID per call) would give the replay a DIFFERENT key, and nothing
+// would be deduped. The key is a pure function of the measurement's contents -
+// the record IS its own stored key material.
+//
+// The scheme follows backfill.py's send(): a readable, named string built from
+// the identifying fields; printable ASCII with no control characters.
+
+// Per-record key for POST /v1/calls (the start call).
+std::string idem_start(const json::Pairs& body);
+
+// Per-request key for POST /v1/calls/complete. Derived from the group being
+// sent, exactly like backfill.py: a single record is just a group of one.
+// Empty group -> empty string (no header).
+std::string idem_complete(const std::vector<json::Pairs>& group);
+
+// Current time as seconds since the epoch (float).
 double now_s();
 
-// Standard-URL: `$BATCHWATCH_URL` ellers `https://batchwatch.dev`.
-std::string standard_url();
+// Default URL: `$BATCHWATCH_URL` else `https://batchwatch.dev`.
+std::string default_url();
 
-// Standard-timeout i sekunder: `$BATCHWATCH_TIMEOUT` ellers `2.0`.
-double standard_timeout();
+// Default timeout in seconds: `$BATCHWATCH_TIMEOUT` else `2.0`.
+double default_timeout();
 
-// Standard-spool-sti. `$BATCHWATCH_SPOOL` styrer den:
-// - sat og ikke-tom -> den sti
-// - sat og tom -> tom streng (spooling fra)
-// - ikke sat -> en fil i temp-mappen
-// `has_value` fortaeller om der overhovedet er en sti (false => spooling fra).
-std::string standard_spool(bool& has_value);
+// Default spool path. `$BATCHWATCH_SPOOL` controls it:
+// - set and non-empty -> that path
+// - set and empty -> empty string (spooling off)
+// - not set -> a file in the temp directory
+// `has_value` tells whether there is any path at all (false => spooling off).
+std::string default_spool(bool& has_value);
 
 }  // namespace fields
 }  // namespace batchwatch

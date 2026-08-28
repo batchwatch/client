@@ -65,7 +65,7 @@ against a socket that accepts but never answers.
 No prompts, no completions, no system prompts, no tool calls, no file names.
 The request body is built from a fixed allowlist — provider, model, mode,
 endpoint, request count, token counts, timestamps, status — and everything
-else is dropped in `_rens()` on the way out. There is no field to put text
+else is dropped in `_scrub()` on the way out. There is no field to put text
 in.
 
 `tests/test_no_content.py` asserts it on the bytes a real HTTP server

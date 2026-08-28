@@ -1,13 +1,13 @@
-// Et lillebitte test-framework og faelles testudstyr - ingen gtest, ingen
-// eksterne libs. En global liste af tests, en main() der koerer dem alle og
-// exiter non-zero ved fejl, plus en RIGTIG loopback-HTTP-server, en
-// black-hole-lytter og en lukket-port-hjaelper.
+// A tiny test framework and shared test fixtures - no gtest, no external libs.
+// A global list of tests, a main() that runs them all and exits non-zero on
+// failure, plus a REAL loopback HTTP server, a black-hole listener and a
+// closed-port helper.
 //
-// Testene koerer mod en RIGTIG HTTP-server paa loopback (BSD-socket paa
-// 127.0.0.1:0), ikke mod en stubbet transport. Det er netvaerksopfoerslen der
-// skal bevises - saa skal netvaerket ogsaa vaere med. Alt binder til port 0 (en
-// efemer port valgt af OS'et), saa en fast port ikke kan goere testen flaky af
-// grunde der intet har med batchwatch at goere.
+// The tests run against a REAL HTTP server on loopback (a BSD socket on
+// 127.0.0.1:0), not against a stubbed transport. It is the network behaviour
+// that must be proven - so the network must be part of it. Everything binds to
+// port 0 (an ephemeral port chosen by the OS), so a fixed port cannot make the
+// test flaky for reasons that have nothing to do with batchwatch.
 #ifndef BATCHWATCH_TEST_HARNESS_HPP
 #define BATCHWATCH_TEST_HARNESS_HPP
 
@@ -29,7 +29,7 @@
 
 #include "batchwatch/json.hpp"
 
-// ------------------------------------------------------------ test-registrering
+// ------------------------------------------------------------ test registration
 
 namespace bwtest {
 
@@ -49,7 +49,7 @@ struct Registrar {
     }
 };
 
-// Undtagelse kastet af en fejlet assertion.
+// Exception thrown by a failed assertion.
 struct AssertionError {
     std::string message;
 };
@@ -69,22 +69,22 @@ inline void fail(const std::string& msg) { throw AssertionError{msg}; }
         }                                                                   \
     } while (0)
 
-// ------------------------------------------------------------ loopback-server
+// ------------------------------------------------------------ loopback server
 
 using batchwatch::json::Value;
 
-// Eet request som fake-serveren saa.
+// One request as the fake server saw it.
 struct Captured {
     std::string method;
-    std::string path;  // sti inkl. query
+    std::string path;  // path incl. query
     std::map<std::string, std::string> headers;
-    Value body;      // parsed JSON-krop (objekt/array/null)
+    Value body;      // parsed JSON body (object/array/null)
     bool body_present = false;
-    std::string raw;  // raa krop-tekst
+    std::string raw;  // raw body text
 };
 
-// En batchwatch-server der optager alt hvad den faar og svarer med et stubbet
-// body. Konfigurer set_reply/set_status for at overstyre standardsvar.
+// A batchwatch server that records everything it receives and replies with a
+// stubbed body. Configure set_reply/set_status to override the default reply.
 class FakeServer {
 public:
     FakeServer();
@@ -96,13 +96,13 @@ public:
     void set_status(const std::string& prefix, int code);
 
     std::vector<Captured> all_calls();
-    // Alle kald hvis sti starter med praefiks (og matcher metode, hvis givet).
+    // All calls whose path starts with the prefix (and matches method, if given).
     std::vector<Captured> calls_to(const std::string& prefix,
                                    const std::string& method);
-    // Alt: stier, headere og raa kroppe, som een streng - til en grov
-    // "laek secreten"-scan.
+    // Everything: paths, headers and raw bodies, as one string - for a coarse
+    // "leak the secret" scan.
     std::string everything_we_received();
-    // Vent op til `ms` millisekunder paa at `cond` bliver sand.
+    // Wait up to `ms` milliseconds for `cond` to become true.
     bool wait_for(const std::function<bool()>& cond, int ms);
 
 private:
@@ -121,9 +121,9 @@ private:
     std::map<std::string, int> statuses_;
 };
 
-// Lytter, men svarer aldrig. Beviser at timeouten holder. En lukket port giver
-// "connection refused" med det samme og tester dermed ikke timeouten - kun
-// fejlhaandteringen. Her accepterer vi aldrig forbindelsen.
+// Listens, but never answers. Proves the timeout holds. A closed port gives
+// "connection refused" immediately and thus does not test the timeout - only
+// the error handling. Here we never accept the connection.
 class BlackHole {
 public:
     BlackHole();
@@ -135,19 +135,19 @@ private:
     std::string url_;
 };
 
-// En URL til en port ingen lytter paa: oejeblikkelig connection refused.
+// A URL to a port nobody listens on: immediate connection refused.
 std::string closed_port();
 
-// En frisk spool-sti i en per-test temp-mappe. Navnet er unikt pr. kald.
+// A fresh spool path in a per-test temp directory. The name is unique per call.
 std::string temp_spool(const std::string& tag);
 
-// Laes en JSONL-fil tilbage til poster. Manglende fil = ingen poster.
+// Read a JSONL file back into records. A missing file = no records.
 std::vector<batchwatch::json::Pairs> lines(const std::string& path);
 
-// Slaa en noegle op i et par-sat objekt (nullptr hvis fravaerende).
+// Look up a key in a pair-set object (nullptr if absent).
 const Value* field(const batchwatch::json::Pairs& pairs, const std::string& key);
 
-// Findes filen?
+// Does the file exist?
 bool path_exists(const std::string& path);
 
 }  // namespace bwtest

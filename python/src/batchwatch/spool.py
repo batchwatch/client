@@ -30,12 +30,12 @@ import threading
 
 log = logging.getLogger("batchwatch")
 
-# Serverens loft paa een POST /v1/calls/complete.
+# The server's cap on one POST /v1/calls/complete.
 MAX_BATCH = 500
 
-# Loft paa spoolfilen. Er batchwatch nede i en uge, skal en travl pipeline
-# ikke fylde brugerens disk op. Naar loftet er naaet, tabes maalingen - og
-# det er det rigtige valg: hans maskine er ikke vores lager.
+# Cap on the spool file. If batchwatch is down for a week, a busy pipeline
+# must not fill up the user's disk. When the cap is reached, the measurement
+# is dropped - and that is the right choice: his machine is not our storage.
 MAX_BYTES = 5 * 1024 * 1024
 
 
@@ -46,14 +46,14 @@ class Spool:
         self.path = path
         self.pending = path + ".pending"
         self.max_bytes = max_bytes
-        # Maalingerne kommer fra baggrundstraade, een pr. afsluttet kald.
-        # Uden laasen taber to samtidige afslutninger den ene af sig selv:
-        # "find enden, skriv" er ikke atomart, og paa Windows er O_APPEND
-        # det heller ikke. Set i en test med tre paa een gang: to linjer
-        # naaede frem.
-        self._laas = threading.Lock()
+        # The measurements come from background threads, one per completed
+        # call. Without the lock, two concurrent completions lose one of
+        # themselves: "find the end, write" is not atomic, and on Windows
+        # O_APPEND is not either. Seen in a test with three at once: two lines
+        # made it through.
+        self._lock = threading.Lock()
 
-    # ------------------------------------------------------------------ skriv
+    # ------------------------------------------------------------------ write
 
     def append(self, record):
         """Store one completed measurement. Returns True if it was stored.
@@ -62,40 +62,40 @@ class Spool:
         failure that caused the spooling.
         """
         try:
-            with self._laas:
-                return self._skriv_en(record)
+            with self._lock:
+                return self._write_one(record)
         except Exception as e:                                    # noqa: BLE001
-            log.debug("batchwatch: kunne ikke spoole: %s", e)
+            log.debug("batchwatch: could not spool: %s", e)
             return False
 
-    def _skriv_en(self, record):
+    def _write_one(self, record):
         if (os.path.exists(self.path)
                 and os.path.getsize(self.path) >= self.max_bytes):
-            log.debug("batchwatch: spool er fuld (%s) - maalingen tabes",
+            log.debug("batchwatch: spool is full (%s) - measurement dropped",
                       self.path)
             return False
-        mappe = os.path.dirname(self.path)
-        if mappe:
-            os.makedirs(mappe, exist_ok=True)
-        # "a+b" og ikke "ab": vi skal kunne LAESE den sidste byte, og "ab"
-        # er skrivebeskyttet. Slutter filen midt i en linje efter et
-        # nedbrud, skal den naeste maaling ikke limes fast paa den - saa
-        # taber vi ikke bare den halve linje, men ogsaa den hele.
+        folder = os.path.dirname(self.path)
+        if folder:
+            os.makedirs(folder, exist_ok=True)
+        # "a+b" and not "ab": we need to be able to READ the last byte, and
+        # "ab" is write-only. If the file ends mid-line after a crash, the
+        # next measurement must not be glued onto it - otherwise we lose not
+        # just the half line, but the whole one too.
         with open(self.path, "a+b") as f:
             f.seek(0, os.SEEK_END)
-            stoerrelse = f.tell()
-            foran = b""
-            if stoerrelse > 0:
-                f.seek(stoerrelse - 1)
+            size = f.tell()
+            prefix = b""
+            if size > 0:
+                f.seek(size - 1)
                 if f.read(1) != b"\n":
-                    foran = b"\n"
-            # EEN skrivning. Deles den op, kan en anden skriver naa at
-            # skyde sin linje ind imellem de to halvdele.
-            f.write(foran + (json.dumps(record) + "\n").encode("utf-8"))
-        log.debug("batchwatch: maaling spoolet til %s", self.path)
+                    prefix = b"\n"
+            # ONE write. If it is split, another writer can slip its line in
+            # between the two halves.
+            f.write(prefix + (json.dumps(record) + "\n").encode("utf-8"))
+        log.debug("batchwatch: measurement spooled to %s", self.path)
         return True
 
-    # ------------------------------------------------------------------- laes
+    # ------------------------------------------------------------------- read
 
     def take(self):
         """Move everything spooled into the pending file and return it.
@@ -104,66 +104,66 @@ class Spool:
         send - including when the spool could not be read at all.
         """
         try:
-            with self._laas:
-                return self._tag()
+            with self._lock:
+                return self._take()
         except Exception as e:                                    # noqa: BLE001
-            log.debug("batchwatch: kunne ikke laese spool: %s", e)
+            log.debug("batchwatch: could not read spool: %s", e)
             return []
 
-    def _tag(self):
-        poster = self._laes(self.pending) + self._laes(self.path)
-        if not poster:
+    def _take(self):
+        records = self._read(self.pending) + self._read(self.path)
+        if not records:
             return []
-        # Raekkefoelgen er med vilje: skriv pending FOER kilden fjernes.
-        # Et nedbrud midt imellem skal give dubletter, ikke tab - en dublet
-        # kan ses og filtreres fra, en tabt maaling findes ikke.
-        self._skriv(self.pending, poster)
+        # The order is deliberate: write pending BEFORE removing the source.
+        # A crash in between must produce duplicates, not loss - a duplicate
+        # can be seen and filtered out, a lost measurement does not exist.
+        self._write(self.pending, records)
         if os.path.exists(self.path):
             os.remove(self.path)
-        return poster
+        return records
 
     def keep(self, remaining):
         """Put records back after a partial or failed flush."""
         try:
-            with self._laas:
+            with self._lock:
                 if remaining:
-                    self._skriv(self.pending, remaining)
+                    self._write(self.pending, remaining)
                 elif os.path.exists(self.pending):
                     os.remove(self.pending)
         except Exception as e:                                    # noqa: BLE001
-            log.debug("batchwatch: kunne ikke skrive spool tilbage: %s", e)
+            log.debug("batchwatch: could not write spool back: %s", e)
 
     def size(self):
         """Number of records waiting on disk. Best effort, never raises."""
         try:
-            with self._laas:
-                return len(self._laes(self.pending)) + len(self._laes(self.path))
+            with self._lock:
+                return len(self._read(self.pending)) + len(self._read(self.path))
         except Exception as e:                                    # noqa: BLE001
-            log.debug("batchwatch: kunne ikke taelle spool: %s", e)
+            log.debug("batchwatch: could not count spool: %s", e)
             return 0
 
-    # ----------------------------------------------------------------- privat
+    # ---------------------------------------------------------------- private
 
     @staticmethod
-    def _laes(sti):
-        if not os.path.exists(sti):
+    def _read(path):
+        if not os.path.exists(path):
             return []
-        ud = []
-        with open(sti, encoding="utf-8") as f:
-            for linje in f:
-                linje = linje.strip()
-                if not linje:
+        out = []
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
                     continue
                 try:
-                    ud.append(json.loads(linje))
+                    out.append(json.loads(line))
                 except ValueError:
-                    # En halvskreven linje efter et nedbrud. Spring den over
-                    # i stedet for at tabe resten af filen.
-                    log.debug("batchwatch: ubrugelig linje i spool sprunget over")
-        return ud
+                    # A half-written line after a crash. Skip it rather than
+                    # lose the rest of the file.
+                    log.debug("batchwatch: unusable line in spool skipped")
+        return out
 
     @staticmethod
-    def _skriv(sti, poster):
-        with open(sti, "w", encoding="utf-8") as f:
-            for p in poster:
+    def _write(path, records):
+        with open(path, "w", encoding="utf-8") as f:
+            for p in records:
                 f.write(json.dumps(p) + "\n")

@@ -96,7 +96,7 @@ socket that accepts but never answers.
 No prompts, no completions, no system prompts, no tool calls, no file names.
 The request body is built from a fixed allowlist of twelve fields — provider,
 model, mode, endpoint, request count, token counts, timestamps, status,
-ttfb_ms, source — and everything else is dropped by `fields::rens` on the way
+ttfb_ms, source — and everything else is dropped by `fields::strip` on the way
 out. There is no field to put text in.
 
 `tests/no_content.rs` asserts it on the bytes a real loopback HTTP server

@@ -79,7 +79,7 @@ against a socket that accepts but never answers.
 No prompts, no completions, no system prompts, no tool calls, no file names.
 The request body is built from a fixed allowlist — provider, model, mode,
 endpoint, request count, token counts, timestamps, status — and everything
-else is dropped by `Batchwatch.rens` on the way out. There is no field to put
+else is dropped by `Batchwatch.sanitize` on the way out. There is no field to put
 text in.
 
 `test/test_no_content.rb` asserts it on the bytes a real HTTP server received,

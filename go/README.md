@@ -90,7 +90,7 @@ socket that accepts but never answers.
 No prompts, no completions, no system prompts, no tool calls, no file names.
 The request body is built from a fixed allowlist — provider, model, mode,
 endpoint, request count, token counts, timestamps, status — and everything
-else is dropped by `Rens()` on the way out. There is no field to put text in.
+else is dropped by `Scrub()` on the way out. There is no field to put text in.
 
 `no_content_test.go` asserts it on the bytes a real HTTP server received, with
 a positive control so the test cannot pass by the client simply sending

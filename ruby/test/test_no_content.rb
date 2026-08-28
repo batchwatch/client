@@ -1,44 +1,44 @@
 # frozen_string_literal: true
 
-# Klienten sender tider og tokental. Aldrig prompt, aldrig svar.
+# The client sends times and token counts. Never a prompt, never a completion.
 #
-# Og: output_tokens defaulter til null, ALDRIG 0. Nul er en maaling, fravaer er
-# ikke, og serveren prissaetter dem forskelligt med vilje - output koster
-# fem-seks gange saa meget som input, saa et default paa nul giver en
-# systematisk for lav besparelse uden at nogen kan se det.
+# And: output_tokens defaults to nil, NEVER 0. Zero is a measurement, absence
+# is not, and the server prices them differently on purpose - output costs five
+# to six times as much as input, so a default of zero yields a systematically
+# too-low saving without anyone seeing it.
 require_relative "test_helper"
 
 class TestNoContent < Minitest::Test
-  include ReneOmgivelser
+  include CleanEnv
 
-  HEMMELIG_PROMPT = "SECRET-PROMPT-kundens-journal-cpr-0101781234"
-  HEMMELIGT_SVAR = "SECRET-COMPLETION-diagnosen-er-fortrolig"
+  SECRET_PROMPT = "SECRET-PROMPT-customer-record-ssn-0101781234"
+  SECRET_COMPLETION = "SECRET-COMPLETION-the-diagnosis-is-confidential"
 
-  def test_ingen_prompt_eller_svar_forlader_maskinen
-    server = FalskServer.new
+  def test_no_prompt_or_completion_leaves_the_machine
+    server = FakeServer.new
     bw = Batchwatch::Client.new(base_url: server.url, timeout: 2.0)
-    prompt = HEMMELIG_PROMPT # brugerens data, i hans egen kode
-    svar = HEMMELIGT_SVAR
+    prompt = SECRET_PROMPT # the user's data, in his own code
+    answer = SECRET_COMPLETION
     bw.track("gpt-5.6-sol", input_tokens: 9720) do |t|
-      t.done(output_tokens: svar.split.length)
+      t.done(output_tokens: answer.split.length)
     end
     assert bw.flush(timeout: 5.0)
 
-    alt = server.alt_vi_modtog
-    refute_includes alt, HEMMELIG_PROMPT
-    refute_includes alt, HEMMELIGT_SVAR
-    refute_includes alt, prompt
+    everything = server.everything_we_received
+    refute_includes everything, SECRET_PROMPT
+    refute_includes everything, SECRET_COMPLETION
+    refute_includes everything, prompt
 
-    # Positiv kontrol: optageren VIRKER. Uden den her ville testen ovenfor
-    # ogsaa bestaa hvis klienten slet ikke havde sendt noget.
-    assert_includes alt, "gpt-5.6-sol"
-    assert_includes alt, "9720"
+    # Positive control: the recorder WORKS. Without this one, the test above
+    # would also pass if the client had not sent anything at all.
+    assert_includes everything, "gpt-5.6-sol"
+    assert_includes everything, "9720"
   ensure
-    server&.luk
+    server&.close
   end
 
-  def test_kroppen_indeholder_kun_tilladte_felter
-    server = FalskServer.new
+  def test_the_body_contains_only_allowed_fields
+    server = FakeServer.new
     bw = Batchwatch::Client.new(base_url: server.url, timeout: 2.0)
     bw.track("gpt-5.6-sol", input_tokens: 9720,
              endpoint: "/v1/chat/completions") do |t|
@@ -46,92 +46,92 @@ class TestNoContent < Minitest::Test
     end
     assert bw.flush(timeout: 5.0)
 
-    kald = server.kald_til("/v1/calls")
-    refute_empty kald, "klienten sendte ingenting - testen beviser intet"
-    kald.each do |k|
-      (k[:body] || {}).each_key do |navn|
-        assert_includes Batchwatch::TILLADTE_FELTER, navn, "ukendt felt sendt: #{navn}"
+    calls = server.calls_to("/v1/calls")
+    refute_empty calls, "the client sent nothing - the test proves nothing"
+    calls.each do |k|
+      (k[:body] || {}).each_key do |name|
+        assert_includes Batchwatch::ALLOWED_FIELDS, name, "unknown field sent: #{name}"
       end
     end
   ensure
-    server&.luk
+    server&.close
   end
 
-  def test_rens_smider_alt_udenfor_listen_vaek
-    # Enhedstesten paa selve spaerren. rens er det sted man peger paa naar nogen
-    # spoerger hvordan vi ved at en prompt ikke kan slippe ud.
-    ud = Batchwatch.rens("model" => "m", "prompt" => HEMMELIG_PROMPT,
-                         "messages" => [{ "content" => HEMMELIGT_SVAR }],
-                         "input_tokens" => 5)
-    assert_equal({ "model" => "m", "input_tokens" => 5 }, ud)
+  def test_sanitize_drops_everything_off_the_list
+    # The unit test on the barrier itself. sanitize is the place you point to
+    # when someone asks how we know a prompt cannot get out.
+    out = Batchwatch.sanitize("model" => "m", "prompt" => SECRET_PROMPT,
+                              "messages" => [{ "content" => SECRET_COMPLETION }],
+                              "input_tokens" => 5)
+    assert_equal({ "model" => "m", "input_tokens" => 5 }, out)
   end
 
-  def test_rens_haandterer_ogsaa_symbol_noegler
-    # Klientens interne kroppe bruger string-noegler, men rens skal vaere robust
-    # hvis en symbol-noegle sniger sig ind - den maa aldrig lade en prompt slippe
-    # ud paa en teknikalitet.
-    ud = Batchwatch.rens(model: "m", prompt: HEMMELIG_PROMPT, input_tokens: 5)
-    assert_equal({ "model" => "m", "input_tokens" => 5 }, ud)
+  def test_sanitize_also_handles_symbol_keys
+    # The client's internal bodies use string keys, but sanitize must be robust
+    # if a symbol key sneaks in - it must never let a prompt out on a
+    # technicality.
+    out = Batchwatch.sanitize(model: "m", prompt: SECRET_PROMPT, input_tokens: 5)
+    assert_equal({ "model" => "m", "input_tokens" => 5 }, out)
   end
 
-  def test_output_tokens_er_null_og_ikke_nul_naar_de_er_ukendte
-    server = FalskServer.new
+  def test_output_tokens_is_nil_and_not_zero_when_unknown
+    server = FakeServer.new
     bw = Batchwatch::Client.new(base_url: server.url, timeout: 2.0)
     bw.track("gpt-5.6-sol", input_tokens: 9720) do |t|
-      t.done # vi kender dem ikke
+      t.done # we do not know them
     end
     assert bw.flush(timeout: 5.0)
 
-    patch = server.kald_til("/v1/calls/c_", "PATCH")
-    refute_empty patch, "ingen PATCH - saa er der ikke noget at bevise"
-    krop = patch.last[:body]
-    assert_includes krop.keys, "output_tokens"
-    assert_nil krop["output_tokens"], "output_tokens blev til #{krop['output_tokens'].inspect}"
+    patch = server.calls_to("/v1/calls/c_", "PATCH")
+    refute_empty patch, "no PATCH - then there is nothing to prove"
+    body = patch.last[:body]
+    assert_includes body.keys, "output_tokens"
+    assert_nil body["output_tokens"], "output_tokens became #{body['output_tokens'].inspect}"
   ensure
-    server&.luk
+    server&.close
   end
 
-  def test_output_tokens_nul_bliver_sendt_som_nul
-    # Nul er et gyldigt maalt tal. Vi maa ikke lave det om til fravaer.
-    server = FalskServer.new
+  def test_output_tokens_zero_is_sent_as_zero
+    # Zero is a valid measured number. We must not turn it into absence.
+    server = FakeServer.new
     bw = Batchwatch::Client.new(base_url: server.url, timeout: 2.0)
     bw.track("gpt-5.6-sol", input_tokens: 9720) do |t|
       t.done(output_tokens: 0)
     end
     assert bw.flush(timeout: 5.0)
-    krop = server.kald_til("/v1/calls/c_", "PATCH").last[:body]
-    assert_equal 0, krop["output_tokens"]
+    body = server.calls_to("/v1/calls/c_", "PATCH").last[:body]
+    assert_equal 0, body["output_tokens"]
   ensure
-    server&.luk
+    server&.close
   end
 
-  def test_advice_udelader_output_tokens_naar_de_ikke_er_oplyst
-    server = FalskServer.new
-    server.svar["/v1/should-i-batch"] = { "verdict" => "run_batch" }
+  def test_advice_omits_output_tokens_when_not_provided
+    server = FakeServer.new
+    server.responses["/v1/should-i-batch"] = { "verdict" => "run_batch" }
     bw = Batchwatch::Client.new(base_url: server.url, timeout: 2.0)
     assert_equal true, bw.should_batch("gpt-5.6-sol", max_wait: "15m")
-    sti = server.kald_til("/v1/should-i-batch").last[:path]
-    refute_includes sti, "output_tokens"
-    assert_includes sti, "max_wait=15m"
-    # Positiv kontrol paa selve query-bygningen.
+    path = server.calls_to("/v1/should-i-batch").last[:path]
+    refute_includes path, "output_tokens"
+    assert_includes path, "max_wait=15m"
+    # Positive control on the query building itself.
     bw.advice("gpt-5.6-sol", output_tokens: 4519)
-    assert_includes server.kald_til("/v1/should-i-batch").last[:path], "output_tokens=4519"
+    assert_includes server.calls_to("/v1/should-i-batch").last[:path], "output_tokens=4519"
   ensure
-    server&.luk
+    server&.close
   end
 
-  def test_spoolet_maaling_har_ogsaa_null
-    # Spoolen skriver den fulde maaling. Nullet skal ogsaa overleve disken.
+  def test_spooled_measurement_also_has_nil
+    # The spool writes the full measurement. The nil must also survive the disk.
     Dir.mktmpdir("bw-test") do |dir|
-      sti = File.join(dir, "spool.jsonl")
-      bw = Batchwatch::Client.new(base_url: lukket_port, token: "tk_test",
-                                  timeout: 0.5, spool: sti)
+      path = File.join(dir, "spool.jsonl")
+      bw = Batchwatch::Client.new(base_url: closed_port, token: "tk_test",
+                                  timeout: 0.5, spool: path)
       bw.track("gpt-5.6-sol", input_tokens: 9720) { |t| t.done }
       assert bw.flush(timeout: 5.0)
-      poster = File.readlines(sti).reject { |l| l.strip.empty? }.map { |l| JSON.parse(l) }
-      assert_equal 1, poster.length
-      assert_nil poster[0]["output_tokens"]
-      refute_includes File.read(sti), HEMMELIG_PROMPT
+      records = File.readlines(path).reject { |l| l.strip.empty? }.map { |l| JSON.parse(l) }
+      assert_equal 1, records.length
+      assert_nil records[0]["output_tokens"]
+      refute_includes File.read(path), SECRET_PROMPT
     end
   end
 end

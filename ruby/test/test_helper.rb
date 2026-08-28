@@ -1,18 +1,18 @@
 # frozen_string_literal: true
 
-# Faelles testudstyr.
+# Shared test harness.
 #
-# Testene koerer mod en RIGTIG HTTP-server paa loopback, ikke mod en stubbet
-# Net::HTTP. Vi tester at klienten opfoerer sig ordentligt paa netvaerket -
-# saa skal netvaerket ogsaa vaere med.
+# The tests run against a REAL HTTP server on loopback, not a stubbed
+# Net::HTTP. We test that the client behaves properly on the network - so the
+# network should be part of it.
 #
-# Alle servere binder til port 0. Portnumre er delt med alt andet paa
-# maskinen, og en fast port ville goere testen flaky af grunde der intet har
-# med batchwatch at goere.
+# All servers bind to port 0. Port numbers are shared with everything else on
+# the machine, and a fixed port would make the tests flaky for reasons that
+# have nothing to do with batchwatch.
 #
-# Vi ruller en lille raa HTTP/1.1-server paa TCPServer i stedet for WEBrick,
-# saa suiten ikke afhaenger af noget uden for standardbiblioteket - praecis
-# som klienten selv.
+# We roll a small raw HTTP/1.1 server on TCPServer instead of WEBrick, so the
+# suite does not depend on anything outside the standard library - exactly like
+# the client itself.
 require "socket"
 require "json"
 require "thread"
@@ -21,66 +21,67 @@ require "minitest/autorun"
 $LOAD_PATH.unshift File.expand_path("../lib", __dir__)
 require "batchwatch"
 
-# En batchwatch-server der optager alt hvad den faar.
-class FalskServer
+# A batchwatch server that records everything it receives.
+class FakeServer
   attr_reader :port, :url
 
-  def initialize(svar: {}, status: {})
-    @kald = []      # [{method:, path:, headers:, body:}]
-    @raa = []       # de raa bytes vi modtog
-    @svar = svar    # sti-praefiks -> krop
-    @status = status # sti-praefiks -> statuskode
-    @laas = Mutex.new
+  def initialize(responses: {}, statuses: {})
+    @calls = []       # [{method:, path:, headers:, body:}]
+    @raw = []         # the raw bytes we received
+    @responses = responses  # path prefix -> body
+    @statuses = statuses    # path prefix -> status code
+    @lock = Mutex.new
 
     @srv = TCPServer.new("127.0.0.1", 0)
     @port = @srv.addr[1]
     @url = "http://127.0.0.1:#{@port}"
     @stop = false
-    @traad = Thread.new { serve_forever }
+    @thread = Thread.new { serve_forever }
   end
 
-  def svar
-    @svar
+  def responses
+    @responses
   end
 
-  def status
-    @status
+  def statuses
+    @statuses
   end
 
-  # Alle kald hvis sti starter med praefiks (og matcher metode, hvis givet).
-  def kald_til(praefiks, metode = nil)
-    @laas.synchronize do
-      @kald.select do |k|
-        k[:path].start_with?(praefiks) && (metode.nil? || k[:method] == metode)
+  # All calls whose path starts with prefix (and matches method, if given).
+  def calls_to(prefix, method = nil)
+    @lock.synchronize do
+      @calls.select do |k|
+        k[:path].start_with?(prefix) && (method.nil? || k[:method] == method)
       end
     end
   end
 
-  def kald
-    @laas.synchronize { @kald.dup }
+  def calls
+    @lock.synchronize { @calls.dup }
   end
 
-  # Alt: stier, headere og kroppe, som een streng. Til en grov "laek secreten"-scan.
-  def alt_vi_modtog
-    @laas.synchronize do
-      dele = []
-      @kald.each_with_index do |k, i|
-        dele << k[:path]
-        dele << JSON.generate(k[:headers])
-        dele << @raa[i]
+  # Everything: paths, headers and bodies, as one string. For a rough
+  # "leak the secret" scan.
+  def everything_we_received
+    @lock.synchronize do
+      parts = []
+      @calls.each_with_index do |k, i|
+        parts << k[:path]
+        parts << JSON.generate(k[:headers])
+        parts << @raw[i]
       end
-      dele.join("\n")
+      parts.join("\n")
     end
   end
 
-  def luk
+  def close
     @stop = true
     begin
       @srv.close
     rescue StandardError
       nil
     end
-    @traad.join(2)
+    @thread.join(2)
   end
 
   private
@@ -90,42 +91,42 @@ class FalskServer
       break if @stop
 
       begin
-        klient = @srv.accept
+        client = @srv.accept
       rescue StandardError
         break
       end
-      Thread.new(klient) { |c| haandter(c) }
+      Thread.new(client) { |c| handle(c) }
     end
   end
 
-  def haandter(conn)
-    linje = conn.gets
-    return if linje.nil?
+  def handle(conn)
+    line = conn.gets
+    return if line.nil?
 
-    metode, sti, = linje.split(" ")
+    method, path, = line.split(" ")
     headers = {}
     while (h = conn.gets) && h != "\r\n" && h != "\n"
-      navn, _, vaerdi = h.partition(":")
-      headers[navn.strip.downcase] = vaerdi.strip
+      name, _, value = h.partition(":")
+      headers[name.strip.downcase] = value.strip
     end
     n = (headers["content-length"] || "0").to_i
-    raa = n > 0 ? conn.read(n) : ""
-    krop = begin
-      raa.empty? ? nil : JSON.parse(raa)
+    raw = n > 0 ? conn.read(n) : ""
+    body = begin
+      raw.empty? ? nil : JSON.parse(raw)
     rescue JSON::ParserError
       nil
     end
 
-    @laas.synchronize do
-      @kald << { method: metode, path: sti, headers: headers, body: krop }
-      @raa << raa
+    @lock.synchronize do
+      @calls << { method: method, path: path, headers: headers, body: body }
+      @raw << raw
     end
 
-    sti_ren = sti.split("?").first
-    krop_ud, kode = svar_for(sti_ren, metode)
-    data = JSON.generate(krop_ud)
-    statustekst = kode == 201 ? "Created" : "OK"
-    conn.write("HTTP/1.1 #{kode} #{statustekst}\r\n")
+    path_clean = path.split("?").first
+    body_out, code = response_for(path_clean, method)
+    data = JSON.generate(body_out)
+    status_text = code == 201 ? "Created" : "OK"
+    conn.write("HTTP/1.1 #{code} #{status_text}\r\n")
     conn.write("content-type: application/json\r\n")
     conn.write("content-length: #{data.bytesize}\r\n")
     conn.write("connection: close\r\n")
@@ -141,97 +142,98 @@ class FalskServer
     end
   end
 
-  def svar_for(sti, metode)
-    @svar.each do |praefiks, krop|
-      return [krop, @status.fetch(praefiks, 200)] if sti.start_with?(praefiks)
+  def response_for(path, method)
+    @responses.each do |prefix, body|
+      return [body, @statuses.fetch(prefix, 200)] if path.start_with?(prefix)
     end
-    if sti.start_with?("/v1/calls/complete")
-      sidste = @laas.synchronize { @kald.last }
-      n = sidste && sidste[:body].is_a?(Array) ? sidste[:body].length : 0
+    if path.start_with?("/v1/calls/complete")
+      last = @lock.synchronize { @calls.last }
+      n = last && last[:body].is_a?(Array) ? last[:body].length : 0
       return [{ "accepted" => n, "rejected" => 0, "ids" => [], "errors" => [] }, 201]
     end
-    if sti == "/v1/calls" && metode == "POST"
+    if path == "/v1/calls" && method == "POST"
       return [{ "id" => "c_test0000000000000001", "recorded_at" => 0 }, 201]
     end
-    if sti.start_with?("/v1/calls/")
-      return [{ "id" => sti.split("/").last, "duration_s" => 1, "status" => "completed" }, 200]
+    if path.start_with?("/v1/calls/")
+      return [{ "id" => path.split("/").last, "duration_s" => 1, "status" => "completed" }, 200]
     end
 
     [{ "verdict" => "run_batch" }, 200]
   end
 end
 
-# Lytter, men svarer aldrig. Til at bevise at timeouten holder.
+# Listens, but never answers. To prove that the timeout holds.
 #
-# En lukket port giver "connection refused" med det samme og tester dermed
-# ikke timeouten - kun fejlhaandteringen. Her accepterer vi aldrig
-# forbindelsen, saa klienten sidder og venter indtil den selv giver op.
-class SortHul
+# A closed port gives "connection refused" immediately and therefore does not
+# test the timeout - only the error handling. Here we never accept the
+# connection, so the client sits and waits until it gives up on its own.
+class BlackHole
   attr_reader :port, :url
 
   def initialize
     @srv = TCPServer.new("127.0.0.1", 0)
     @port = @srv.addr[1]
     @url = "http://127.0.0.1:#{@port}"
-    # Vi accepterer aldrig; forbindelser bliver liggende i OS-koeen.
+    # We never accept; connections stay in the OS queue.
   end
 
-  def luk
+  def close
     @srv.close
   rescue StandardError
     nil
   end
 end
 
-# En port ingen lytter paa. Giver oejeblikkelig connection refused.
-def lukket_port
+# A port nobody listens on. Gives immediate connection refused.
+def closed_port
   s = TCPServer.new("127.0.0.1", 0)
   port = s.addr[1]
   s.close
   "http://127.0.0.1:#{port}"
 end
 
-# En midlertidig mappe pr. testkoersel, oprydningen sker af sig selv.
+# A temporary directory per test run, cleaned up on its own.
 require "tmpdir"
 
 module TmpSpool
-  def med_tmp
+  def with_tmp
     Dir.mktmpdir("bw-test") { |d| yield d }
   end
 end
 
-# Faelles opsaetning: ingen test maa afhaenge af udviklerens egne
-# miljoevariabler, og alle skruer ID_VENT_S ned saa vi ikke venter tre
-# sekunder pr. afsluttet maaling.
-module ReneOmgivelser
-  ORIGINAL_ID_VENT = Batchwatch::ID_VENT_S
+# Shared setup: no test may depend on the developer's own environment
+# variables, and all of them turn ID_WAIT_S down so we do not wait three
+# seconds per completed measurement.
+module CleanEnv
+  ORIGINAL_ID_WAIT = Batchwatch::ID_WAIT_S
 
   def setup
     super
-    @gemte_env = {}
-    %w[BATCHWATCH_TOKEN BATCHWATCH_URL BATCHWATCH_TIMEOUT BATCHWATCH_SPOOL].each do |navn|
-      @gemte_env[navn] = ENV[navn]
-      ENV.delete(navn)
+    @saved_env = {}
+    %w[BATCHWATCH_TOKEN BATCHWATCH_URL BATCHWATCH_TIMEOUT BATCHWATCH_SPOOL].each do |name|
+      @saved_env[name] = ENV[name]
+      ENV.delete(name)
     end
-    # Afslutningen venter paa start-kaldets id. Tre sekunder er rigtigt i drift
-    # og spild i en testkoersel - serverne her svarer paa mikrosekunder, og dem
-    # der aldrig svarer skal vi netop ikke vente paa.
-    silence_warnings { Batchwatch.const_set(:ID_VENT_S, 0.5) }
+    # Completion waits for the start call's id. Three seconds is right in
+    # production and wasted in a test run - the servers here answer in
+    # microseconds, and the ones that never answer are exactly the ones we must
+    # not wait for.
+    silence_warnings { Batchwatch.const_set(:ID_WAIT_S, 0.5) }
   end
 
   def teardown
-    @gemte_env.each { |k, v| v.nil? ? ENV.delete(k) : ENV[k] = v }
-    silence_warnings { Batchwatch.const_set(:ID_VENT_S, ORIGINAL_ID_VENT) }
+    @saved_env.each { |k, v| v.nil? ? ENV.delete(k) : ENV[k] = v }
+    silence_warnings { Batchwatch.const_set(:ID_WAIT_S, ORIGINAL_ID_WAIT) }
     super
   end
 
   private
 
   def silence_warnings
-    gammel = $VERBOSE
+    old = $VERBOSE
     $VERBOSE = nil
     yield
   ensure
-    $VERBOSE = gammel
+    $VERBOSE = old
   end
 end

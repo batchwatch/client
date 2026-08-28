@@ -4,86 +4,88 @@ import dev.batchwatch.Client;
 
 import static dev.batchwatch.tests.TestHelper.BlackHole;
 import static dev.batchwatch.tests.TestHelper.FakeServer;
-import static dev.batchwatch.tests.TestHelper.lukketPort;
+import static dev.batchwatch.tests.TestHelper.closedPort;
 
 /**
- * Det vigtigste krav: et batchwatch-udfald maa aldrig stoppe brugerens job.
+ * The most important requirement: a batchwatch failure must never stop the
+ * user's job.
  *
- * <p>Testene her koerer mod en port ingen lytter paa, og mod en socket der
- * lytter men aldrig svarer. Ingen af delene maa kunne maerkes af kalderen -
- * hverken som en undtagelse eller som en ventetid der betyder noget.
+ * <p>The tests here run against a port no one listens on, and against a socket
+ * that listens but never answers. Neither may reach the caller - not as an
+ * exception and not as a wait that matters.
  */
 public final class TestFailOpen {
 
     public static Harness suite() {
         Harness h = new Harness("TestFailOpen");
 
-        h.test("track kaster ikke naar serveren er vaek", t -> {
-            Client bw = new Client(new Client.Options().baseUrl(lukketPort()).timeout(0.5));
-            int[] resultat = {0};
+        h.test("track does not throw when the server is gone", t -> {
+            Client bw = new Client(new Client.Options().baseUrl(closedPort()).timeout(0.5));
+            int[] result = {0};
             bw.track("gpt-5.6-sol", 10, tr -> {
-                resultat[0] = 2 + 2;
+                result[0] = 2 + 2;
                 tr.done(5);
             });
-            t.assertEquals(4, resultat[0]);
+            t.assertEquals(4, result[0]);
             t.assertTrue(bw.flush(5.0));
         });
 
-        h.test("track er hurtig naar serveren haenger", t -> {
-            // Blokerer klienten paa netvaerket, betaler brugeren for vores nedbrud.
-            try (BlackHole sorthul = new BlackHole()) {
-                Client bw = new Client(new Client.Options().baseUrl(sorthul.url).timeout(0.5));
+        h.test("track is fast when the server hangs", t -> {
+            // If the client blocks on the network, the user pays for our outage.
+            try (BlackHole blackHole = new BlackHole()) {
+                Client bw = new Client(new Client.Options().baseUrl(blackHole.url).timeout(0.5));
                 long t0 = System.nanoTime();
                 bw.track("gpt-5.6-sol", 10, tr -> tr.done(5));
-                double brugt = (System.nanoTime() - t0) / 1e9;
-                // Selve blokken maa stort set ikke koste noget: alt netvaerk
-                // ligger i baggrundstraade. Loftet er rundhaandet for at taale
-                // en travl maskine.
-                t.assertLessThan(1.0, brugt, "track() blokerede " + brugt + " s");
+                double spent = (System.nanoTime() - t0) / 1e9;
+                // The block itself must cost almost nothing: all network work is
+                // on background threads. The limit is generous to tolerate a busy
+                // machine.
+                t.assertLessThan(1.0, spent, "track() blocked " + spent + " s");
             }
         });
 
-        h.test("brugerens egen undtagelse slipper igennem", t -> {
-            // Vi sluger vores egne fejl - aldrig kalderens.
-            Client bw = new Client(new Client.Options().baseUrl(lukketPort()).timeout(0.5));
+        h.test("the caller's own exception passes through", t -> {
+            // We swallow our own errors - never the caller's.
+            Client bw = new Client(new Client.Options().baseUrl(closedPort()).timeout(0.5));
             t.assertThrows(ArithmeticException.class, () -> {
                 bw.track("gpt-5.6-sol", 10, tr -> {
                     int x = 1 / 0;
                 });
-            }, "kalderens undtagelse blev slugt");
+            }, "the caller's exception was swallowed");
             bw.flush(5.0);
         });
 
-        h.test("should_batch giver kalderens default tilbage", t -> {
-            Client bw = new Client(new Client.Options().baseUrl(lukketPort()).timeout(0.5));
+        h.test("should_batch returns the caller's default", t -> {
+            Client bw = new Client(new Client.Options().baseUrl(closedPort()).timeout(0.5));
             t.assertEquals(false, bw.shouldBatch("gpt-5.6-sol", "15m"));
             t.assertEquals(true, bw.shouldBatch("gpt-5.6-sol", "15m", true));
         });
 
-        h.test("should_batch holder timeouten naar serveren haenger", t -> {
-            // Denne ER synkron - kalderen venter paa svaret - saa timeouten er
-            // det eneste der beskytter ham.
-            try (BlackHole sorthul = new BlackHole()) {
-                Client bw = new Client(new Client.Options().baseUrl(sorthul.url).timeout(0.5));
+        h.test("should_batch holds the timeout when the server hangs", t -> {
+            // This one IS synchronous - the caller waits for the answer - so the
+            // timeout is the only thing protecting them.
+            try (BlackHole blackHole = new BlackHole()) {
+                Client bw = new Client(new Client.Options().baseUrl(blackHole.url).timeout(0.5));
                 long t0 = System.nanoTime();
                 t.assertEquals(false, bw.shouldBatch("gpt-5.6-sol", "15m"));
-                double brugt = (System.nanoTime() - t0) / 1e9;
-                t.assertLessThan(3.0, brugt, "should_batch ventede " + brugt + " s paa en doed server");
+                double spent = (System.nanoTime() - t0) / 1e9;
+                t.assertLessThan(3.0, spent, "should_batch waited " + spent + " s on a dead server");
             }
         });
 
-        h.test("advice og wait_now returnerer null", t -> {
-            Client bw = new Client(new Client.Options().baseUrl(lukketPort()).timeout(0.5));
+        h.test("advice and wait_now return null", t -> {
+            Client bw = new Client(new Client.Options().baseUrl(closedPort()).timeout(0.5));
             t.assertNull(bw.advice("gpt-5.6-sol"));
             t.assertNull(bw.waitNow("gpt-5.6-sol"));
         });
 
-        h.test("serverfejl er ogsaa fejl der sluges", t -> {
-            // 500 fra en server der ER der. En anden gren end "ingen forbindelse".
+        h.test("server errors are also errors that get swallowed", t -> {
+            // 500 from a server that IS there. A different branch than "no
+            // connection".
             try (FakeServer server = new FakeServer()) {
                 java.util.Map<String, Object> boom = new java.util.LinkedHashMap<>();
                 boom.put("error", "boom");
-                server.svar("/v1", boom).status("/v1", 500);
+                server.respond("/v1", boom).status("/v1", 500);
                 Client bw = new Client(new Client.Options().baseUrl(server.url).timeout(1.0));
                 t.assertEquals(false, bw.shouldBatch("gpt-5.6-sol"));
                 bw.track("gpt-5.6-sol", 10, tr -> tr.done(5));
@@ -91,23 +93,23 @@ public final class TestFailOpen {
             }
         });
 
-        h.test("enabled=false sender intet", t -> {
+        h.test("enabled=false sends nothing", t -> {
             try (FakeServer server = new FakeServer()) {
                 Client bw = new Client(new Client.Options().baseUrl(server.url).enabled(false));
                 bw.track("gpt-5.6-sol", 10, tr -> tr.done(5));
                 bw.flush(2.0);
-                t.assertEmpty(server.kald(), "en deaktiveret klient sendte alligevel");
+                t.assertEmpty(server.calls(), "a disabled client sent anyway");
             }
         });
 
-        h.test("positiv kontrol: serveren bliver ellers kaldt", t -> {
-            // Uden den her beviser testene ovenfor ingenting: en klient der
-            // aldrig sender noget ville ogsaa bestaa dem alle sammen.
+        h.test("positive control: the server does get called otherwise", t -> {
+            // Without this the tests above prove nothing: a client that never
+            // sends anything would also pass all of them.
             try (FakeServer server = new FakeServer()) {
                 Client bw = new Client(new Client.Options().baseUrl(server.url).timeout(2.0));
                 bw.track("gpt-5.6-sol", 10, tr -> tr.done(5));
                 t.assertTrue(bw.flush(5.0));
-                t.assertNotEmpty(server.kaldTil("/v1/calls", "POST"), "ingen POST /v1/calls");
+                t.assertNotEmpty(server.callsTo("/v1/calls", "POST"), "no POST /v1/calls");
             }
         });
 

@@ -15,29 +15,29 @@
  * quietly turns itself off rather than failing.
  */
 
-/* Serverens loft paa een POST /v1/calls/complete. */
+/* The server's cap on a single POST /v1/calls/complete. */
 export const MAX_BATCH = 500;
 
-/* Loft paa spoolfilen. Er batchwatch nede i en uge, skal en travl pipeline
- * ikke fylde brugerens disk op. Naar loftet er naaet, tabes maalingen -
- * hans maskine er ikke vores lager. */
+/* Cap on the spool file. If batchwatch is down for a week, a busy pipeline
+ * must not fill up the user's disk. When the cap is reached, the measurement
+ * is dropped - their machine is not our storage. */
 export const MAX_BYTES = 5 * 1024 * 1024;
 
 export type Record_ = Record<string, unknown>;
 
 type FS = typeof import('node:fs');
 
-let fsModul: FS | null | undefined;
+let fsModule: FS | null | undefined;
 
 /** Load `node:fs` once. Returns null where there is no filesystem. */
 async function fs(): Promise<FS | null> {
-  if (fsModul !== undefined) return fsModul;
+  if (fsModule !== undefined) return fsModule;
   try {
-    fsModul = (await import('node:fs')) as FS;
+    fsModule = (await import('node:fs')) as FS;
   } catch {
-    fsModul = null;
+    fsModule = null;
   }
-  return fsModul;
+  return fsModule;
 }
 
 export class Spool {
@@ -66,28 +66,28 @@ export class Spool {
       if (f.existsSync(this.path) && f.statSync(this.path).size >= this.maxBytes) {
         return false;
       }
-      const mappe = this.path.replace(/[\\/][^\\/]*$/, '');
-      if (mappe && mappe !== this.path && !f.existsSync(mappe)) {
-        f.mkdirSync(mappe, { recursive: true });
+      const dir = this.path.replace(/[\\/][^\\/]*$/, '');
+      if (dir && dir !== this.path && !f.existsSync(dir)) {
+        f.mkdirSync(dir, { recursive: true });
       }
-      /* Alt herunder er SYNKRONT med vilje. To maalinger der afsluttes i
-       * samme tick maa ikke kunne flette sig ind i hinandens skrivning, og
-       * i JavaScript er den eneste maade at garantere det paa at der ikke
-       * er et await imellem. */
+      /* Everything below is SYNCHRONOUS on purpose. Two measurements that
+       * finish in the same tick must not be able to interleave into each
+       * other's write, and in JavaScript the only way to guarantee that is
+       * to have no await in between. */
       const fd = f.openSync(this.path, 'a+');
       try {
-        const stoerrelse = f.fstatSync(fd).size;
-        let foran = '';
-        if (stoerrelse > 0) {
-          /* Slutter filen midt i en linje efter et nedbrud, maa den naeste
-           * maaling ikke limes fast paa den - saa taber vi ikke bare den
-           * halve linje, men ogsaa den hele. */
+        const size = f.fstatSync(fd).size;
+        let prefix = '';
+        if (size > 0) {
+          /* If the file ends mid-line after a crash, the next measurement
+           * must not be glued onto it - otherwise we lose not just the half
+           * line but the whole one too. */
           const b = new Uint8Array(1);
-          f.readSync(fd, b, 0, 1, stoerrelse - 1);
-          if (b[0] !== 0x0a) foran = '\n';
+          f.readSync(fd, b, 0, 1, size - 1);
+          if (b[0] !== 0x0a) prefix = '\n';
         }
-        // EEN skrivning: deles den op, kan en anden skriver komme imellem.
-        f.writeSync(fd, foran + JSON.stringify(record) + '\n');
+        // ONE write: if it is split up, another writer can slip in between.
+        f.writeSync(fd, prefix + JSON.stringify(record) + '\n');
       } finally {
         f.closeSync(fd);
       }
@@ -108,14 +108,15 @@ export class Spool {
     const f = await fs();
     if (!f) return [];
     try {
-      const poster = [...this.read(f, this.pending), ...this.read(f, this.path)];
-      if (poster.length === 0) return [];
-      /* Raekkefoelgen er med vilje: skriv pending FOER kilden fjernes. Et
-       * nedbrud midt imellem skal give dubletter, ikke tab - en dublet kan
-       * ses og filtreres fra, en tabt maaling findes ikke. */
-      this.write(f, this.pending, poster);
+      const records = [...this.read(f, this.pending), ...this.read(f, this.path)];
+      if (records.length === 0) return [];
+      /* The ordering is on purpose: write pending BEFORE the source is
+       * removed. A crash in between must yield duplicates, not loss - a
+       * duplicate can be seen and filtered out, a lost measurement does not
+       * exist. */
+      this.write(f, this.pending, records);
       if (f.existsSync(this.path)) f.unlinkSync(this.path);
-      return poster;
+      return records;
     } catch (e) {
       this.onError(e);
       return [];
@@ -146,22 +147,22 @@ export class Spool {
     }
   }
 
-  private read(f: FS, sti: string): Record_[] {
-    if (!f.existsSync(sti)) return [];
-    const ud: Record_[] = [];
-    for (const linje of f.readFileSync(sti, 'utf8').split('\n')) {
-      if (!linje.trim()) continue;
+  private read(f: FS, path: string): Record_[] {
+    if (!f.existsSync(path)) return [];
+    const out: Record_[] = [];
+    for (const line of f.readFileSync(path, 'utf8').split('\n')) {
+      if (!line.trim()) continue;
       try {
-        ud.push(JSON.parse(linje) as Record_);
+        out.push(JSON.parse(line) as Record_);
       } catch {
-        // En halvskreven linje efter et nedbrud. Spring den over i stedet
-        // for at tabe resten af filen.
+        // A half-written line after a crash. Skip it instead of losing the
+        // rest of the file.
       }
     }
-    return ud;
+    return out;
   }
 
-  private write(f: FS, sti: string, poster: Record_[]): void {
-    f.writeFileSync(sti, poster.map((p) => JSON.stringify(p) + '\n').join(''), 'utf8');
+  private write(f: FS, path: string, records: Record_[]): void {
+    f.writeFileSync(path, records.map((p) => JSON.stringify(p) + '\n').join(''), 'utf8');
   }
 }

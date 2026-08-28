@@ -2,38 +2,37 @@
 
 # On-disk spool for measurements that could not be delivered.
 #
-# En maaling er mest vaerd praecis naar netvaerket driller, saa det er det
-# vaerst taenkelige oejeblik at tabe en. Uafleverbare *faerdige* maalinger
-# bliver derfor lagt i en JSONL-fil og spillet af senere gennem
+# A measurement is worth the most exactly when the network is misbehaving, so
+# that is the worst possible moment to lose one. Undeliverable *completed*
+# measurements are therefore written to a JSONL file and replayed later through
 # POST /v1/calls/complete.
 #
-# Filformatet er eet JSON-objekt pr. linje, i praecis den form
-# /v1/calls/complete tager imod. Det er det samme format i Python-, Go-,
-# TypeScript- og .NET-klienterne, saa en spoolfil skrevet af den ene kan
-# toemmes af den anden.
+# The file format is one JSON object per line, in exactly the form
+# /v1/calls/complete accepts. It is the same format in the Python, Go,
+# TypeScript and .NET clients, so a spool file written by one can be drained
+# by another.
 #
-# Genafspilning kraever en API-noegle: /v1/calls/complete tager kalderens
-# egne tidsstempler og er lukket for anonyme kaldere af den grund. En klient
-# uden token spooler derfor slet ikke - en fil ingen kan sende er bare en
-# disklaek.
+# Replay requires an API key: /v1/calls/complete takes the caller's own
+# timestamps and is closed to anonymous callers for that reason. A client
+# without a token therefore does not spool at all - a file no one can send is
+# just a disk leak.
 #
-# Traade er haandteret med en mutex; separate processer der deler een
-# spoolfil er de ikke. At appende fra flere processer gaar naesten altid
-# godt, men to processer der toemmer den samme fil samtidig kan sende den
-# samme maaling to gange. Giv hver proces sin egen BATCHWATCH_SPOOL hvis det
-# betyder noget.
+# Threads are handled with a mutex; separate processes sharing one spool file
+# are not. Appending from multiple processes almost always goes fine, but two
+# processes draining the same file at the same time may send the same
+# measurement twice. Give each process its own BATCHWATCH_SPOOL if it matters.
 require "json"
 
 module Batchwatch
-  # Serverens loft paa een POST /v1/calls/complete.
+  # The server's cap on one POST /v1/calls/complete.
   MAX_BATCH = 500
 
-  # Loft paa spoolfilen. Er batchwatch nede i en uge, skal en travl pipeline
-  # ikke fylde brugerens disk op. Naar loftet er naaet, tabes maalingen - og
-  # det er det rigtige valg: hans maskine er ikke vores lager.
+  # Cap on the spool file. If batchwatch is down for a week, a busy pipeline
+  # must not fill the user's disk. When the cap is reached, the measurement is
+  # dropped - and that is the right choice: his machine is not our storage.
   MAX_BYTES = 5 * 1024 * 1024
 
-  # Append-only JSONL-fil af faerdige maalinger der venter paa at blive sendt.
+  # Append-only JSONL file of completed measurements waiting to be sent.
   class Spool
     attr_reader :path, :pending, :max_bytes
 
@@ -42,146 +41,146 @@ module Batchwatch
       @pending = "#{path}.pending"
       @max_bytes = max_bytes
       @logger = logger
-      # Maalingerne kommer fra baggrundstraade, een pr. afsluttet kald.
-      # Uden laasen taber to samtidige afslutninger den ene af sig selv:
-      # "find enden, skriv" er ikke atomart. Set i en test med tre paa een
-      # gang: to linjer naaede frem.
-      @laas = Mutex.new
+      # The measurements come from background threads, one per completed call.
+      # Without the lock, two concurrent completions lose one of themselves:
+      # "find the end, write" is not atomic. Seen in a test with three at once:
+      # two lines made it.
+      @lock = Mutex.new
     end
 
-    # ------------------------------------------------------------------ skriv
+    # ------------------------------------------------------------------ write
 
-    # Gem een faerdig maaling. Returnerer true hvis den blev gemt.
+    # Store one completed measurement. Returns true if it was stored.
     #
-    # Kaster aldrig: at fejle en spool maa ikke vaere vaerre end den
-    # netvaerksfejl der udloeste spoolen.
+    # Never raises: failing a spool must not be worse than the network error
+    # that triggered the spool.
     def append(record)
-      @laas.synchronize { skriv_en(record) }
+      @lock.synchronize { write_one(record) }
     rescue StandardError => e
-      debug("batchwatch: kunne ikke spoole: #{e}")
+      debug("batchwatch: could not spool: #{e}")
       false
     end
 
-    # ------------------------------------------------------------------- laes
+    # ------------------------------------------------------------------- read
 
-    # Flyt alt spoolet ind i pending-filen og returner det.
+    # Move everything spooled into the pending file and return it.
     #
-    # Returnerer en liste af poster. En tom liste betyder at der ikke er
-    # noget at sende - ogsaa naar spoolen slet ikke kunne laeses.
+    # Returns a list of records. An empty list means there is nothing to send -
+    # also when the spool simply could not be read.
     def take
-      @laas.synchronize { tag }
+      @lock.synchronize { take_all }
     rescue StandardError => e
-      debug("batchwatch: kunne ikke laese spool: #{e}")
+      debug("batchwatch: could not read spool: #{e}")
       []
     end
 
-    # Laeg poster tilbage efter en delvis eller fejlet toemning.
+    # Put records back after a partial or failed drain.
     def keep(remaining)
-      @laas.synchronize do
+      @lock.synchronize do
         if remaining && !remaining.empty?
-          skriv(@pending, remaining)
+          write_all(@pending, remaining)
         elsif File.exist?(@pending)
           File.delete(@pending)
         end
       end
     rescue StandardError => e
-      debug("batchwatch: kunne ikke skrive spool tilbage: #{e}")
+      debug("batchwatch: could not write spool back: #{e}")
     end
 
-    # Antal poster der venter paa disken. Bedste forsoeg, kaster aldrig.
+    # Number of records waiting on disk. Best effort, never raises.
     def size
-      @laas.synchronize { laes(@pending).length + laes(@path).length }
+      @lock.synchronize { read_all(@pending).length + read_all(@path).length }
     rescue StandardError => e
-      debug("batchwatch: kunne ikke taelle spool: #{e}")
+      debug("batchwatch: could not count spool: #{e}")
       0
     end
 
     private
 
-    def skriv_en(record)
+    def write_one(record)
       if File.exist?(@path) && File.size(@path) >= @max_bytes
-        debug("batchwatch: spool er fuld (#{@path}) - maalingen tabes")
+        debug("batchwatch: spool is full (#{@path}) - the measurement is dropped")
         return false
       end
-      mappe = File.dirname(@path)
-      FileUtils_mkdir_p(mappe) if mappe && !mappe.empty? && mappe != "."
+      dir = File.dirname(@path)
+      mkdir_p(dir) if dir && !dir.empty? && dir != "."
 
-      linje = JSON.generate(record)
-      # "r+b"/"a+b"-agtig adfaerd: vi skal kunne LAESE den sidste byte, og en
-      # ren append-tilstand er skrivebeskyttet. Slutter filen midt i en linje
-      # efter et nedbrud, skal den naeste maaling ikke limes fast paa den -
-      # saa taber vi ikke bare den halve linje, men ogsaa den hele.
+      line = JSON.generate(record)
+      # "r+b"/"a+b"-like behaviour: we need to be able to READ the last byte,
+      # and a pure append mode is write-only. If the file ends mid-line after a
+      # crash, the next measurement must not be glued onto it - otherwise we
+      # lose not just the half line, but the whole one too.
       File.open(@path, File::WRONLY | File::CREAT, 0o644) do |f|
         f.seek(0, IO::SEEK_END)
-        stoerrelse = f.pos
-        foran = ""
-        if stoerrelse > 0
-          # Laes den sidste byte gennem en separat handle - WRONLY kan ikke
-          # laese. Mangler den afsluttende newline, skyder vi en ind foran.
-          sidste = File.open(@path, "rb") { |r| r.seek(-1, IO::SEEK_END); r.read(1) }
-          foran = "\n" if sidste != "\n"
+        size = f.pos
+        prefix = ""
+        if size > 0
+          # Read the last byte through a separate handle - WRONLY cannot read.
+          # If the trailing newline is missing, we push one in front.
+          last = File.open(@path, "rb") { |r| r.seek(-1, IO::SEEK_END); r.read(1) }
+          prefix = "\n" if last != "\n"
         end
-        # EEN skrivning. Deles den op, kan en anden skriver naa at skyde sin
-        # linje ind imellem de to halvdele.
-        f.write("#{foran}#{linje}\n")
+        # ONE write. If it is split, another writer can slip its line in
+        # between the two halves.
+        f.write("#{prefix}#{line}\n")
       end
-      debug("batchwatch: maaling spoolet til #{@path}")
+      debug("batchwatch: measurement spooled to #{@path}")
       true
     end
 
-    def tag
-      poster = laes(@pending) + laes(@path)
-      return [] if poster.empty?
+    def take_all
+      records = read_all(@pending) + read_all(@path)
+      return [] if records.empty?
 
-      # Raekkefoelgen er med vilje: skriv pending FOER kilden fjernes. Et
-      # nedbrud midt imellem skal give dubletter, ikke tab - en dublet kan
-      # ses og filtreres fra, en tabt maaling findes ikke.
-      skriv(@pending, poster)
+      # The order is deliberate: write pending BEFORE the source is removed. A
+      # crash in between must produce duplicates, not loss - a duplicate can be
+      # seen and filtered out, a lost measurement does not exist.
+      write_all(@pending, records)
       File.delete(@path) if File.exist?(@path)
-      poster
+      records
     end
 
-    def laes(sti)
-      return [] unless File.exist?(sti)
+    def read_all(path)
+      return [] unless File.exist?(path)
 
-      ud = []
-      File.foreach(sti) do |linje|
-        linje = linje.strip
-        next if linje.empty?
+      out = []
+      File.foreach(path) do |line|
+        line = line.strip
+        next if line.empty?
 
         begin
-          ud << JSON.parse(linje)
+          out << JSON.parse(line)
         rescue JSON::ParserError
-          # En halvskreven linje efter et nedbrud. Spring den over i stedet
-          # for at tabe resten af filen.
-          debug("batchwatch: ubrugelig linje i spool sprunget over")
+          # A half-written line after a crash. Skip it instead of losing the
+          # rest of the file.
+          debug("batchwatch: unusable line in spool skipped")
         end
       end
-      ud
+      out
     end
 
-    def skriv(sti, poster)
-      File.open(sti, "w") do |f|
-        poster.each { |p| f.write("#{JSON.generate(p)}\n") }
+    def write_all(path, records)
+      File.open(path, "w") do |f|
+        records.each { |p| f.write("#{JSON.generate(p)}\n") }
       end
     end
 
-    # Vi undgaar en afhaengighed af 'fileutils' i biblioteket ved at rulle en
-    # lille rekursiv mkdir selv - standardbiblioteket kan det hele.
-    def FileUtils_mkdir_p(mappe)
-      return if File.directory?(mappe)
+    # We avoid a dependency on 'fileutils' in the library by rolling a small
+    # recursive mkdir ourselves - the standard library can do all of it.
+    def mkdir_p(dir)
+      return if File.directory?(dir)
 
-      forael = File.dirname(mappe)
-      FileUtils_mkdir_p(forael) if forael != mappe && !File.directory?(forael)
+      parent = File.dirname(dir)
+      mkdir_p(parent) if parent != dir && !File.directory?(parent)
       begin
-        Dir.mkdir(mappe)
+        Dir.mkdir(dir)
       rescue Errno::EEXIST
-        # En anden traad naaede at lave den. Fint.
+        # Another thread got to make it. Fine.
       end
     end
 
-    def debug(besked)
-      @logger&.debug(besked)
+    def debug(msg)
+      @logger&.debug(msg)
     end
   end
 end

@@ -134,7 +134,13 @@ public sealed class AdviceOptions
 public sealed class BatchwatchClient : IDisposable
 {
     /// <summary>Client version, sent as the user agent.</summary>
-    public const string Version = "0.1.0";
+    /* This is the SECOND place the .NET client declares its version - the
+       other is <Version> in Batchwatch.csproj, which is what NuGet publishes.
+       Two declarations of one number drift, and the one that drifts is the
+       one in the User-Agent, so a support question arrives with a version
+       that was never released. Bump both, or better: make the csproj the
+       only home the day someone is in this file with time to spare. */
+    public const string Version = "0.2.0";
 
     /* Field names that may leave the machine. Nothing else exists in the body.
      * NoContentTests pins the list.
@@ -233,8 +239,17 @@ public sealed class BatchwatchClient : IDisposable
     /// <summary>
     /// One HTTP call. Throws on failure - only the public methods swallow.
     /// </summary>
+    /// <param name="idem">
+    /// Optional Idempotency-Key. On the write routes (/v1/calls and
+    /// /v1/calls/complete) it lets the server dedup a resend: the same body
+    /// plus the same key writes the measurement once, however many times a
+    /// die-and-reflush sends it (#30). The key is derived from the record, so
+    /// the replay carries byte-for-byte the same key as the first attempt.
+    /// Null means no header.
+    /// </param>
     internal async Task<JsonDocument?> CallAsync(string path, HttpMethod method,
                                                  string? body = null,
+                                                 string? idem = null,
                                                  CancellationToken ct = default)
     {
         using var req = new HttpRequestMessage(method, BaseUrl + path);
@@ -242,6 +257,10 @@ public sealed class BatchwatchClient : IDisposable
         if (!string.IsNullOrEmpty(Token))
         {
             req.Headers.TryAddWithoutValidation("authorization", "Bearer " + Token);
+        }
+        if (!string.IsNullOrEmpty(idem))
+        {
+            req.Headers.TryAddWithoutValidation("idempotency-key", idem);
         }
         if (body is not null)
         {
@@ -541,7 +560,11 @@ public sealed class BatchwatchClient : IDisposable
             var body = "[" + string.Join(",", group) + "]";
             try
             {
-                using var r = await CallAsync("/v1/calls/complete", HttpMethod.Post, body)
+                // The key is derived from the group: a replay after a crash
+                // re-chunks the records identically (the spool preserves order),
+                // so the key is the same and the server dedups the double write.
+                using var r = await CallAsync("/v1/calls/complete", HttpMethod.Post, body,
+                        IdemComplete(group))
                     .ConfigureAwait(false);
                 if (r is not null && r.RootElement.TryGetProperty("accepted", out var a))
                 {
@@ -623,6 +646,66 @@ public sealed class BatchwatchClient : IDisposable
             }
         }
         return outBody;
+    }
+
+    /* ---------------------------------------------------------- idempotency */
+    //
+    // The die-and-reflush problem: the process dies with a finished measurement
+    // on disk, starts again and replays it. If the first attempt already
+    // reached the server, the replay must NOT count the same job twice - a
+    // duplicate row drags the percentiles (the whole product) toward the slow
+    // tail, because the slow calls are exactly the ones that time out and get
+    // resent.
+    //
+    // The fix is an Idempotency-Key the server dedups on. The rule that makes
+    // it work: the key is DERIVED FROM THE MEASUREMENT, deterministically, so
+    // the replay reconstructs exactly the same key as the first attempt. A
+    // fresh key at send time (a UUID per call) would give the replay a
+    // DIFFERENT key, and nothing would be deduped. The key is a pure function
+    // of the measurement's content - the record IS its own stored key material.
+    //
+    // The scheme follows backfill.py's send(): a readable, named string built
+    // from the identifying fields; printable ASCII with no control characters.
+
+    private static string IdemField(IReadOnlyDictionary<string, object?> body, string name)
+        => body.TryGetValue(name, out var v) && v is not null ? v.ToString() ?? string.Empty : string.Empty;
+
+    private static string IdemField(JsonElement e, string name)
+        => e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String
+            ? v.GetString() ?? string.Empty
+            : string.Empty;
+
+    /// <summary>Per-record key for POST /v1/calls (the start call).</summary>
+    internal static string IdemStart(IReadOnlyDictionary<string, object?> body)
+        => "bw-start-" + IdemField(body, "provider") + "-" + IdemField(body, "model")
+            + "-" + IdemField(body, "started_at");
+
+    /// <summary>
+    /// Per-request key for POST /v1/calls/complete from a single record dict
+    /// (the completion fallback). A single record is a group of one.
+    /// </summary>
+    internal static string IdemComplete(IReadOnlyDictionary<string, object?> record)
+        => "bw-complete-" + IdemField(record, "provider") + "-" + IdemField(record, "started_at")
+            + "-1-" + IdemField(record, "ended_at");
+
+    /// <summary>
+    /// Per-request key for POST /v1/calls/complete from a group of raw JSON
+    /// lines (the spool replay). Derived from the group exactly like
+    /// backfill.py: a reflush of the SAME records re-chunks them identically
+    /// (the spool preserves order), so the same request carries the same key.
+    /// </summary>
+    internal static string? IdemComplete(IReadOnlyList<string> group)
+    {
+        if (group.Count == 0)
+        {
+            return null;
+        }
+        using var first = JsonDocument.Parse(group[0]);
+        using var last = JsonDocument.Parse(group[group.Count - 1]);
+        return "bw-complete-" + IdemField(first.RootElement, "provider")
+            + "-" + IdemField(first.RootElement, "started_at")
+            + "-" + group.Count.ToString(CultureInfo.InvariantCulture)
+            + "-" + IdemField(last.RootElement, "ended_at");
     }
 
     /// <inheritdoc/>

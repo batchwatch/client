@@ -96,7 +96,7 @@ func TestAdviceAndWaitNowReturnNil(t *testing.T) {
 
 func Test500FromALiveServerIsAlsoSwallowed(t *testing.T) {
 	s := startFakeServer(t)
-	s.svar["/v1"] = map[string]any{"error": "boom"}
+	s.replies["/v1"] = map[string]any{"error": "boom"}
 	s.status["/v1"] = 500
 
 	bw := New(Options{BaseURL: s.URL, Timeout: time.Second, SpoolDisabled: true})

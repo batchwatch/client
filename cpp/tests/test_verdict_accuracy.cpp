@@ -1,12 +1,13 @@
-// Udfaldsmaaling (#101): raadet vi gav haeftes paa den senere afslutning.
+// Outcome measurement (#101): the advice we gave is attached to the later
+// completion.
 //
-// Saa serveren senere kan vise "vores p90 holdt X% af tiden", skal klienten
-// huske hvad den anbefalede - og haefte det paa afslutningen af det SAMME job.
-// Korrelationen er en dokumenteret tilnaermelse: seneste-raad-pr-model.
+// So the server can later show "our p90 held X% of the time", the client must
+// remember what it recommended - and attach it to the completion of the SAME
+// job. The correlation is a documented approximation: latest-advice-per-model.
 //
-// Ingen ny PII: kun modellen, tiderne vi allerede sender, og de tal vi selv fik
-// tilbage fra serveren. Har vi intet raad, haefter vi ingenting - og slet ikke
-// et opfundet nul.
+// No new PII: only the model, the times we already send, and the numbers we got
+// back from the server ourselves. If we have no advice, we attach nothing - and
+// certainly not an invented zero.
 #include <string>
 
 #include "batchwatch/client.hpp"
@@ -23,8 +24,8 @@ std::shared_ptr<Batchwatch> up_client(const std::string& base) {
         Options().base_url(base).timeout(2.0).spool_disabled());
 }
 
-// should-i-batch-svar med rigtige percentiler at citere.
-json::Value advice_svar() {
+// A should-i-batch reply with real percentiles to quote.
+json::Value advice_reply() {
     return json::make_object({
         {"verdict", json::Value::str("run_batch")},
         {"p50_s", json::Value::real(1234.0)},
@@ -33,17 +34,17 @@ json::Value advice_svar() {
     });
 }
 
-// Sidste afslutnings-krop (PATCH mod /v1/calls/c_...).
+// The last completion body (PATCH against /v1/calls/c_...).
 Captured last_patch(FakeServer& s) {
     auto patch = s.calls_to("/v1/calls/c_", "PATCH");
-    BW_ASSERT(!patch.empty(), "ingen afslutning fanget - testen beviser intet");
+    BW_ASSERT(!patch.empty(), "no completion captured - the test proves nothing");
     return patch.back();
 }
 
-// Et heltal-agtigt tal (900.0 skrives som 900, laeses tilbage som Int).
-std::int64_t heltal(const json::Value* v) {
+// An integer-like number (900.0 is written as 900, read back as an Int).
+std::int64_t as_int(const json::Value* v) {
     std::int64_t n = -1;
-    BW_ASSERT(v != nullptr && v->as_i64(n), "feltet var ikke et tal");
+    BW_ASSERT(v != nullptr && v->as_i64(n), "the field was not a number");
     return n;
 }
 
@@ -51,56 +52,56 @@ std::int64_t heltal(const json::Value* v) {
 
 BW_TEST(completion_carries_advice_after_should_batch) {
     FakeServer s;
-    s.set_reply("/v1/should-i-batch", advice_svar());
+    s.set_reply("/v1/should-i-batch", advice_reply());
     auto bw = up_client(s.url());
 
     BW_ASSERT(bw->should_batch("gpt-5.6-sol", Advice().max_wait("15m")),
-              "forventede at should_batch anbefalede batch");
+              "expected should_batch to recommend batch");
 
     auto t = bw->track("gpt-5.6-sol", TrackOpts().input_tokens(9720));
     t->done(DoneOpts().output_tokens(4519));
     bw->flush();
 
     const Captured c = last_patch(s);
-    BW_ASSERT(c.body.is_object(), "afslutningskroppen var ikke et objekt");
+    BW_ASSERT(c.body.is_object(), "the completion body was not an object");
     const json::Value* av = c.body.get("acted_verdict");
-    BW_ASSERT(av != nullptr && av->as_bool(), "acted_verdict skulle vaere true");
-    BW_ASSERT(heltal(c.body.get("deadline_s")) == 900, "deadline_s skulle vaere 900");
-    BW_ASSERT(heltal(c.body.get("quoted_p90_s")) == 5678, "quoted_p90_s forkert");
-    BW_ASSERT(heltal(c.body.get("quoted_p50_s")) == 1234, "quoted_p50_s forkert");
+    BW_ASSERT(av != nullptr && av->as_bool(), "acted_verdict should be true");
+    BW_ASSERT(as_int(c.body.get("deadline_s")) == 900, "deadline_s should be 900");
+    BW_ASSERT(as_int(c.body.get("quoted_p90_s")) == 5678, "quoted_p90_s wrong");
+    BW_ASSERT(as_int(c.body.get("quoted_p50_s")) == 1234, "quoted_p50_s wrong");
 }
 
 BW_TEST(completion_without_prior_advice_carries_nothing) {
     FakeServer s;
     auto bw = up_client(s.url());
 
-    // Intet should_batch for denne model foerst.
+    // No should_batch for this model first.
     auto t = bw->track("gpt-5.6-sol", TrackOpts().input_tokens(9720));
     t->done(DoneOpts().output_tokens(4519));
     bw->flush();
 
     const Captured c = last_patch(s);
-    for (const char* felt : {"acted_verdict", "deadline_s", "quoted_p50_s", "quoted_p90_s"}) {
-        BW_ASSERT(c.body.get(felt) == nullptr,
-                  std::string("haeftede ") + felt + " uden noget raad");
+    for (const char* field_name : {"acted_verdict", "deadline_s", "quoted_p50_s", "quoted_p90_s"}) {
+        BW_ASSERT(c.body.get(field_name) == nullptr,
+                  std::string("attached ") + field_name + " without any advice");
     }
 }
 
 BW_TEST(advice_is_per_model) {
     FakeServer s;
-    s.set_reply("/v1/should-i-batch", advice_svar());
+    s.set_reply("/v1/should-i-batch", advice_reply());
     auto bw = up_client(s.url());
 
     bw->should_batch("gpt-5.6-sol", Advice().max_wait("15m"));
 
-    // Afslut en HELT anden model - den har intet raad.
+    // Close a COMPLETELY different model - it has no advice.
     auto t = bw->track("claude-4-haiku", TrackOpts().input_tokens(100));
     t->done(DoneOpts().output_tokens(50));
     bw->flush();
 
     const Captured c = last_patch(s);
     BW_ASSERT(c.body.get("acted_verdict") == nullptr,
-              "raadet laekkede paa tvaers af modeller");
+              "the advice leaked across models");
 }
 
 BW_TEST(run_sync_gives_acted_verdict_false) {
@@ -113,7 +114,7 @@ BW_TEST(run_sync_gives_acted_verdict_false) {
     auto bw = up_client(s.url());
 
     BW_ASSERT(!bw->should_batch("gpt-5.6-sol", Advice().max_wait("5m")),
-              "forventede at should_batch anbefalede sync");
+              "expected should_batch to recommend sync");
 
     auto t = bw->track("gpt-5.6-sol", TrackOpts().input_tokens(10));
     t->done(DoneOpts().output_tokens(5));
@@ -121,9 +122,9 @@ BW_TEST(run_sync_gives_acted_verdict_false) {
 
     const Captured c = last_patch(s);
     const json::Value* av = c.body.get("acted_verdict");
-    BW_ASSERT(av != nullptr && !av->as_bool(), "acted_verdict skulle vaere false");
-    BW_ASSERT(heltal(c.body.get("deadline_s")) == 300, "deadline_s skulle vaere 300");
-    BW_ASSERT(heltal(c.body.get("quoted_p90_s")) == 34, "quoted_p90_s forkert");
+    BW_ASSERT(av != nullptr && !av->as_bool(), "acted_verdict should be false");
+    BW_ASSERT(as_int(c.body.get("deadline_s")) == 300, "deadline_s should be 300");
+    BW_ASSERT(as_int(c.body.get("quoted_p90_s")) == 34, "quoted_p90_s wrong");
 }
 
 BW_TEST(missing_percentile_is_dropped_not_invented) {
@@ -141,25 +142,25 @@ BW_TEST(missing_percentile_is_dropped_not_invented) {
 
     const Captured c = last_patch(s);
     const json::Value* av = c.body.get("acted_verdict");
-    BW_ASSERT(av != nullptr && av->as_bool(), "acted_verdict skulle vaere true");
-    BW_ASSERT(heltal(c.body.get("quoted_p50_s")) == 7, "quoted_p50_s forkert");
-    BW_ASSERT(c.body.get("quoted_p90_s") == nullptr, "opfandt en manglende p90");
+    BW_ASSERT(av != nullptr && av->as_bool(), "acted_verdict should be true");
+    BW_ASSERT(as_int(c.body.get("quoted_p50_s")) == 7, "quoted_p50_s wrong");
+    BW_ASSERT(c.body.get("quoted_p90_s") == nullptr, "invented a missing p90");
 }
 
-BW_TEST(sekunder_reads_units_else_false) {
+BW_TEST(parse_seconds_reads_units_else_false) {
     double v = 0.0;
-    BW_ASSERT(fields::sekunder("15m", v) && v == 900.0, "15m -> 900");
-    BW_ASSERT(fields::sekunder("1h", v) && v == 3600.0, "1h -> 3600");
-    BW_ASSERT(fields::sekunder("30s", v) && v == 30.0, "30s -> 30");
-    BW_ASSERT(fields::sekunder("2d", v) && v == 172800.0, "2d -> 172800");
-    BW_ASSERT(fields::sekunder("45", v) && v == 45.0, "blankt tal = sekunder");
-    BW_ASSERT(!fields::sekunder("", v), "tom -> false");
-    BW_ASSERT(!fields::sekunder("vroevl", v), "uforstaaeligt -> false, ikke gaet");
+    BW_ASSERT(fields::parse_seconds("15m", v) && v == 900.0, "15m -> 900");
+    BW_ASSERT(fields::parse_seconds("1h", v) && v == 3600.0, "1h -> 3600");
+    BW_ASSERT(fields::parse_seconds("30s", v) && v == 30.0, "30s -> 30");
+    BW_ASSERT(fields::parse_seconds("2d", v) && v == 172800.0, "2d -> 172800");
+    BW_ASSERT(fields::parse_seconds("45", v) && v == 45.0, "a bare number = seconds");
+    BW_ASSERT(!fields::parse_seconds("", v), "empty -> false");
+    BW_ASSERT(!fields::parse_seconds("gibberish", v), "unparseable -> false, not a guess");
 }
 
 BW_TEST(advice_fields_are_allowlisted) {
-    for (const char* felt : {"acted_verdict", "deadline_s", "quoted_p50_s", "quoted_p90_s"}) {
-        BW_ASSERT(fields::is_allowed(felt),
-                  std::string(felt) + " er ikke paa tilladelseslisten");
+    for (const char* field_name : {"acted_verdict", "deadline_s", "quoted_p50_s", "quoted_p90_s"}) {
+        BW_ASSERT(fields::is_allowed(field_name),
+                  std::string(field_name) + " is not on the allowlist");
     }
 }

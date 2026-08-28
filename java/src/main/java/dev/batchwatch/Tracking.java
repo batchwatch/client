@@ -6,38 +6,38 @@ import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
- * Haandtag for een maaling i luften. Returneres af {@link Client#track}.
+ * Handle for one measurement in flight. Returned by {@link Client#track}.
  *
- * <p>Start-kaldet ({@code POST /v1/calls}) og afslutningen ({@code PATCH
- * /v1/calls/{id}} eller {@code POST /v1/calls/complete}) sker begge paa
- * daemon-traade. Afslutningen venter kort paa at start-kaldets id lander -
- * kun baggrundstraaden venter, kalderen er for laengst videre.
+ * <p>The start call ({@code POST /v1/calls}) and the completion ({@code PATCH
+ * /v1/calls/{id}} or {@code POST /v1/calls/complete}) both run on daemon
+ * threads. The completion waits briefly for the start call's id to land - only
+ * the background thread waits, the caller is long gone.
  */
 public final class Tracking {
 
     private final Client bw;
-    private final Map<String, Object> krop;
+    private final Map<String, Object> body;
     private volatile Integer inputTokens;
     private volatile String id;
     private final double t0;
-    private boolean afsluttet = false;
+    private boolean finished = false;
 
-    // Beskytter afsluttet-flaget og id-signalet.
-    private final ReentrantLock laas = new ReentrantLock();
-    private final Condition idKlarCond = laas.newCondition();
-    private boolean idKlar = false;
+    // Guards the finished flag and the id signal.
+    private final ReentrantLock lock = new ReentrantLock();
+    private final Condition idReadyCond = lock.newCondition();
+    private boolean idReady = false;
 
     Tracking(Client bw, String provider, String model, String mode, int requests,
             Integer inputTokens, String endpoint) {
         this.bw = bw;
-        // LinkedHashMap: feltrraekkefoelgen bevares, og null-vaerdier (endpoint)
-        // forsvinder ikke undervejs.
-        this.krop = new LinkedHashMap<>();
-        this.krop.put("provider", provider);
-        this.krop.put("model", model);
-        this.krop.put("mode", mode);
-        this.krop.put("requests", requests);
-        this.krop.put("endpoint", endpoint);
+        // LinkedHashMap: field order is preserved, and null values (endpoint)
+        // do not disappear along the way.
+        this.body = new LinkedHashMap<>();
+        this.body.put("provider", provider);
+        this.body.put("model", model);
+        this.body.put("mode", mode);
+        this.body.put("requests", requests);
+        this.body.put("endpoint", endpoint);
         this.inputTokens = inputTokens;
         this.t0 = System.currentTimeMillis() / 1000.0;
     }
@@ -46,47 +46,49 @@ public final class Tracking {
         return id;
     }
 
-    public boolean afsluttet() {
-        laas.lock();
+    public boolean finished() {
+        lock.lock();
         try {
-            return afsluttet;
+            return finished;
         } finally {
-            laas.unlock();
+            lock.unlock();
         }
     }
 
     void start() {
-        Map<String, Object> k = new LinkedHashMap<>(krop);
+        Map<String, Object> k = new LinkedHashMap<>(body);
         k.put("input_tokens", inputTokens);
         k.put("started_at", Fields.iso(t0));
 
-        bw.iBaggrunden(() -> {
+        Map<String, Object> startBody = Fields.sanitize(k);
+        String startIdem = Fields.idemStart(startBody);
+        bw.inBackground(() -> {
             try {
-                Map<String, Object> r = bw.kald("/v1/calls", "POST", Fields.rens(k), null);
-                laas.lock();
+                Map<String, Object> r = bw.call("/v1/calls", "POST", startBody, null, startIdem);
+                lock.lock();
                 try {
                     id = (r != null && r.get("id") != null) ? String.valueOf(r.get("id")) : null;
-                    idKlar = true;
-                    idKlarCond.signalAll();
+                    idReady = true;
+                    idReadyCond.signalAll();
                 } finally {
-                    laas.unlock();
+                    lock.unlock();
                 }
                 if (r != null && r.get("warning") != null) {
-                    // Serverens advarsel er interessant, men maa aldrig kaste.
+                    // The server's warning is interesting, but must never throw.
                     bw.debug("batchwatch: " + r.get("warning"));
                 }
                 if (r != null) {
-                    bw.maaskeToemSpool();
+                    bw.maybeDrainSpool();
                 }
             } catch (RuntimeException e) {
-                // Selv naar start-kaldet fejler, skal en ventende afslutning
-                // frigives - ellers venter den unoedigt hele ID_VENT_S.
-                laas.lock();
+                // Even when the start call fails, a waiting completion must be
+                // released - otherwise it waits the full ID_WAIT_S for nothing.
+                lock.lock();
                 try {
-                    idKlar = true;
-                    idKlarCond.signalAll();
+                    idReady = true;
+                    idReadyCond.signalAll();
                 } finally {
-                    laas.unlock();
+                    lock.unlock();
                 }
                 throw e;
             }
@@ -94,7 +96,7 @@ public final class Tracking {
     }
 
     /**
-     * Opdater tokentallet naar det foerst kendes efter afsendelsen.
+     * Update the token count when it is only known after submission.
      */
     public void started(Integer inputTokens) {
         if (inputTokens != null) {
@@ -103,50 +105,51 @@ public final class Tracking {
     }
 
     /**
-     * Luk maalingen.
+     * Close the measurement.
      *
-     * <p>output_tokens forbliver null naar du ikke kender dem. Den defaultes
-     * aldrig til nul: nul er en maaling, fravaer er ikke, og serveren
-     * prissaetter dem forskelligt med vilje.
+     * <p>output_tokens stays null when you do not know it. It never defaults to
+     * zero: zero is a measurement, absence is not, and the server prices them
+     * differently on purpose.
      */
     public void done(Integer outputTokens, String status, Integer ttfbMs) {
-        laas.lock();
+        lock.lock();
         try {
-            if (afsluttet) {
+            if (finished) {
                 return;
             }
-            afsluttet = true;
+            finished = true;
         } finally {
-            laas.unlock();
+            lock.unlock();
         }
-        double slut = System.currentTimeMillis() / 1000.0;
+        double end = System.currentTimeMillis() / 1000.0;
 
-        // Udfaldsmaalingen (#101): det seneste raad for DENNE model, haeftet paa
-        // afslutningen. Intet raad -> tom map -> felterne udelades helt.
-        Map<String, Object> raad = Fields.udfaldsfelter(
-                bw.hentRaad(String.valueOf(krop.get("model"))));
+        // The outcome measurement (#101): the latest advice for THIS model,
+        // attached to the completion. No advice -> empty map -> the fields are
+        // omitted entirely.
+        Map<String, Object> advice = Fields.outcomeFields(
+                bw.getAdvice(String.valueOf(body.get("model"))));
 
-        bw.iBaggrunden(() -> {
-            // Vent kort paa at id'et lander fra start-kaldet.
-            ventPaaId();
+        bw.inBackground(() -> {
+            // Wait briefly for the id to land from the start call.
+            waitForId();
             String id2;
-            laas.lock();
+            lock.lock();
             try {
                 id2 = id;
             } finally {
-                laas.unlock();
+                lock.unlock();
             }
 
-            Map<String, Object> fuld = new LinkedHashMap<>(krop);
-            fuld.put("input_tokens", inputTokens);
-            fuld.put("output_tokens", outputTokens);
-            fuld.put("status", status);
-            fuld.put("started_at", Fields.iso(t0));
-            fuld.put("ended_at", Fields.iso(slut));
+            Map<String, Object> full = new LinkedHashMap<>(body);
+            full.put("input_tokens", inputTokens);
+            full.put("output_tokens", outputTokens);
+            full.put("status", status);
+            full.put("started_at", Fields.iso(t0));
+            full.put("ended_at", Fields.iso(end));
             if (ttfbMs != null) {
-                fuld.put("ttfb_ms", ttfbMs);
+                full.put("ttfb_ms", ttfbMs);
             }
-            fuld.putAll(raad);
+            full.putAll(advice);
 
             if (id2 != null) {
                 try {
@@ -154,44 +157,47 @@ public final class Tracking {
                     patch.put("status", status);
                     patch.put("output_tokens", outputTokens);
                     patch.put("ttfb_ms", ttfbMs);
-                    patch.put("ended_at", Fields.iso(slut));
-                    patch.putAll(raad);
-                    bw.kald("/v1/calls/" + id2, "PATCH", Fields.rens(patch), null);
+                    patch.put("ended_at", Fields.iso(end));
+                    patch.putAll(advice);
+                    bw.call("/v1/calls/" + id2, "PATCH", Fields.sanitize(patch), null);
                     return;
                 } catch (RuntimeException e) {
-                    // Serveren har allerede starten. En spoolet genindsendelse
-                    // kan derfor give en dublet hvis PATCH'en naaede frem
-                    // alligevel - valgt med vilje: en dublet kan ses i
-                    // datasaettet, en tabt maaling kan ikke.
-                    bw.debug("batchwatch: PATCH fejlede (" + e + ") - spooler");
-                    bw.spoolMaaling(Fields.rens(fuld));
+                    // The server already has the start. A spooled re-submission
+                    // can therefore produce a duplicate if the PATCH did reach
+                    // the server after all - chosen on purpose: a duplicate can
+                    // be seen in the dataset, a lost measurement cannot.
+                    bw.debug("batchwatch: PATCH failed (" + e + ") - spooling");
+                    bw.spoolMeasurement(Fields.sanitize(full));
                     return;
                 }
             }
-            // Start-kaldet naaede aldrig frem. Send hele maalingen paa een gang
-            // i stedet for at tabe den.
+            // The start call never got through. Send the whole measurement at
+            // once instead of losing it. The key is derived from the
+            // measurement, so a later spool replay of this exact record carries
+            // the SAME key and is deduped (#30).
+            Map<String, Object> sanitized = Fields.sanitize(full);
             try {
-                bw.kald("/v1/calls/complete", "POST", Fields.rens(fuld), null);
+                bw.call("/v1/calls/complete", "POST", sanitized, null,
+                        Fields.idemComplete(java.util.List.of(sanitized)));
             } catch (RuntimeException e) {
-                bw.debug("batchwatch: complete fejlede (" + e + ") - spooler");
-                bw.spoolMaaling(Fields.rens(fuld));
+                bw.debug("batchwatch: complete failed (" + e + ") - spooling");
+                bw.spoolMeasurement(sanitized);
             }
         });
     }
 
-    /** done med default status "completed" og kun output_tokens. */
+    /** done with default status "completed" and only output_tokens. */
     public void done(Integer outputTokens) {
         done(outputTokens, "completed", null);
     }
 
-    /** done uden kendte output_tokens (forbliver null). */
+    /** done without known output_tokens (stays null). */
     public void done() {
         done(null, "completed", null);
     }
 
     /**
-     * Optag jobbet som ikke-faerdigt. En uafsluttet ventetid er ikke en
-     * ventetid.
+     * Record the job as unfinished. An unfinished wait is not a wait.
      */
     public void failed(String status) {
         done(null, status, null);
@@ -201,24 +207,24 @@ public final class Tracking {
         done(null, "failed", null);
     }
 
-    private void ventPaaId() {
-        long fristNs = System.nanoTime() + (long) (Fields.ID_VENT_S * 1_000_000_000L);
-        laas.lock();
+    private void waitForId() {
+        long deadlineNs = System.nanoTime() + (long) (Fields.ID_WAIT_S * 1_000_000_000L);
+        lock.lock();
         try {
-            while (!idKlar) {
-                long restNs = fristNs - System.nanoTime();
+            while (!idReady) {
+                long restNs = deadlineNs - System.nanoTime();
                 if (restNs <= 0) {
                     break;
                 }
                 try {
-                    idKlarCond.awaitNanos(restNs);
+                    idReadyCond.awaitNanos(restNs);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     break;
                 }
             }
         } finally {
-            laas.unlock();
+            lock.unlock();
         }
     }
 }

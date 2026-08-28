@@ -1,45 +1,45 @@
-//! HTTP/1.1 rullet i haanden over `std::net::TcpStream`.
+//! HTTP/1.1 hand-rolled over `std::net::TcpStream`.
 //!
-//! `std` har ingen HTTP-klient, og HARD-kravet er nul crates - saa vi taler
-//! HTTP selv, praecis som Go- og Java-klienterne holder sig til deres
-//! standardbiblioteker. Vi understoetter kun det ene der skal til:
+//! `std` has no HTTP client, and the HARD constraint is zero crates - so we
+//! speak HTTP ourselves, exactly the way the Go and Java clients stick to their
+//! standard libraries. We support only the one thing we need:
 //!
-//! - `GET` og `POST`/`PATCH` med en JSON-krop mod `http://host:port/sti`
-//! - `Content-Length` (ingen chunked request; svar-body laeses via
-//!   `Content-Length` naar den er der, ellers til forbindelsen lukker)
-//! - en bundet connect-timeout og read/write-timeouts paa socket'en, saa en
-//!   server der accepterer men aldrig svarer ikke kan holde os fanget
+//! - `GET` and `POST`/`PATCH` with a JSON body against `http://host:port/path`
+//! - `Content-Length` (no chunked request; the response body is read via
+//!   `Content-Length` when present, otherwise until the connection closes)
+//! - a bounded connect timeout and read/write timeouts on the socket, so a
+//!   server that accepts but never answers cannot hold us captive
 //!
-//! Kun `http://` - klienten defaulter til `https://batchwatch.dev`, men TLS
-//! kan ikke laves uden en crate, saa en `https`-URL uden en TLS-terminerende
-//! proxy giver en fejl her, som de offentlige metoder saa sluger (fail-open).
-//! Til test og til en lokal/proxied opsaetning er `http://` alt der skal til.
-//! `HELE dette valg er dokumenteret i README under "TLS".
+//! `http://` only - the client defaults to `https://batchwatch.dev`, but TLS
+//! cannot be done without a crate, so an `https` URL without a TLS-terminating
+//! proxy returns an error here, which the public methods then swallow
+//! (fail-open). For tests and for a local/proxied setup, `http://` is all you
+//! need. This WHOLE choice is documented in the README under "TLS".
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
-/// Et minimalt HTTP-svar: statuskode og raa body.
+/// A minimal HTTP response: status code and raw body.
 pub struct Response {
     pub status: u16,
     pub body: String,
 }
 
-/// En fejl fra HTTP-laget. Kun teksten betyder noget - de offentlige metoder
-/// logger den til debug-loggeren og sluger den.
+/// An error from the HTTP layer. Only the text matters - the public methods
+/// log it to the debug logger and swallow it.
 #[derive(Debug)]
 pub struct HttpError(pub String);
 
 impl std::fmt::Display for HttpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "batchwatch netvaerksfejl: {}", self.0)
+        write!(f, "batchwatch network error: {}", self.0)
     }
 }
 
 impl std::error::Error for HttpError {}
 
-/// Delene af en URL vi har brug for.
+/// The parts of a URL we need.
 struct Url {
     scheme: String,
     host: String,
@@ -50,9 +50,9 @@ struct Url {
 fn parse_url(url: &str) -> Result<Url, HttpError> {
     let (scheme, rest) = match url.split_once("://") {
         Some((s, r)) => (s.to_string(), r),
-        None => return Err(HttpError(format!("ugyldig URL (mangler skema): {}", url))),
+        None => return Err(HttpError(format!("invalid URL (missing scheme): {}", url))),
     };
-    // Del host[:port] fra sti.
+    // Split host[:port] from path.
     let (authority, path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
@@ -61,7 +61,7 @@ fn parse_url(url: &str) -> Result<Url, HttpError> {
         Some((h, p)) => {
             let port = p
                 .parse::<u16>()
-                .map_err(|_| HttpError(format!("ugyldig port i URL: {}", url)))?;
+                .map_err(|_| HttpError(format!("invalid port in URL: {}", url)))?;
             (h.to_string(), port)
         }
         None => {
@@ -82,35 +82,38 @@ fn parse_url(url: &str) -> Result<Url, HttpError> {
     })
 }
 
-/// Udfoer eet HTTP-kald. `body` er allerede-serialiseret JSON (eller `None`).
-/// `timeout` gaelder baade connect, read og write.
+/// Perform one HTTP call. `body` is already-serialized JSON (or `None`).
+/// `timeout` applies to connect, read and write alike.
 ///
-/// Returnerer et [`Response`] uanset statuskode; kun transport-fejl bliver
-/// `Err`. Kalderen (client::call) laver ikke-2xx om til en fejl selv, saa
-/// baade transport- og HTTP-fejl behandles ens af de offentlige metoder.
+/// Returns a [`Response`] regardless of status code; only transport errors
+/// become `Err`. The caller (client::call) turns non-2xx into an error itself,
+/// so both transport and HTTP errors are handled the same by the public
+/// methods.
+#[allow(clippy::too_many_arguments)]
 pub fn request(
     method: &str,
     url: &str,
     body: Option<&str>,
     token: Option<&str>,
     user_agent: &str,
+    idem: Option<&str>,
     timeout: Duration,
 ) -> Result<Response, HttpError> {
     let u = parse_url(url)?;
     if u.scheme != "http" {
-        // TLS kan ikke laves std-only. Vi fejler tydeligt; den kaldende
-        // fail-open-metode sluger fejlen (ingen maaling gaar tabt - den
-        // spooles). Se README "TLS".
+        // TLS cannot be done std-only. We fail clearly; the calling fail-open
+        // method swallows the error (no measurement is lost - it is spooled).
+        // See README "TLS".
         return Err(HttpError(format!(
-            "kun http:// er understoettet uden en TLS-crate (fik {})",
+            "only http:// is supported without a TLS crate (got {})",
             u.scheme
         )));
     }
 
-    // Bundet connect: proev hver resolveret adresse med connect_timeout.
+    // Bounded connect: try each resolved address with connect_timeout.
     let addr_iter = (u.host.as_str(), u.port)
         .to_socket_addrs()
-        .map_err(|e| HttpError(format!("opslag af {} fejlede: {}", u.host, e)))?;
+        .map_err(|e| HttpError(format!("lookup of {} failed: {}", u.host, e)))?;
 
     let mut stream: Option<TcpStream> = None;
     let mut last_err: Option<String> = None;
@@ -127,15 +130,15 @@ pub fn request(
         Some(s) => s,
         None => {
             return Err(HttpError(format!(
-                "kunne ikke forbinde til {}:{}: {}",
+                "could not connect to {}:{}: {}",
                 u.host,
                 u.port,
-                last_err.unwrap_or_else(|| "ingen adresse".to_string())
+                last_err.unwrap_or_else(|| "no address".to_string())
             )))
         }
     };
 
-    // Read/write-timeouts, saa en haengende server ikke holder os fast.
+    // Read/write timeouts, so a hanging server does not hold us fast.
     stream
         .set_read_timeout(Some(timeout))
         .map_err(|e| HttpError(e.to_string()))?;
@@ -143,8 +146,9 @@ pub fn request(
         .set_write_timeout(Some(timeout))
         .map_err(|e| HttpError(e.to_string()))?;
 
-    // Byg request. HTTP/1.0 med "Connection: close", saa serveren lukker naar
-    // svaret er sendt og vi kan laese til EOF uden at haandtere keep-alive.
+    // Build the request. HTTP/1.0 with "Connection: close", so the server
+    // closes once the response is sent and we can read to EOF without handling
+    // keep-alive.
     let mut req = String::new();
     req.push_str(&format!("{} {} HTTP/1.0\r\n", method, u.path_and_query));
     req.push_str(&format!("host: {}:{}\r\n", u.host, u.port));
@@ -153,6 +157,14 @@ pub fn request(
     req.push_str("connection: close\r\n");
     if let Some(t) = token {
         req.push_str(&format!("authorization: Bearer {}\r\n", t));
+    }
+    // Idempotency-Key on the write paths, so the server can dedup a resend
+    // (#30). The key has already been validated as printable ASCII by the
+    // sender, so it cannot break the request lines.
+    if let Some(k) = idem {
+        if !k.is_empty() {
+            req.push_str(&format!("idempotency-key: {}\r\n", k));
+        }
     }
     let body_bytes = body.unwrap_or("").as_bytes();
     if body.is_some() {
@@ -163,37 +175,37 @@ pub fn request(
 
     stream
         .write_all(req.as_bytes())
-        .map_err(|e| HttpError(format!("skriv fejlede: {}", e)))?;
+        .map_err(|e| HttpError(format!("write failed: {}", e)))?;
     if !body_bytes.is_empty() {
         stream
             .write_all(body_bytes)
-            .map_err(|e| HttpError(format!("skriv krop fejlede: {}", e)))?;
+            .map_err(|e| HttpError(format!("write body failed: {}", e)))?;
     }
     stream
         .flush()
-        .map_err(|e| HttpError(format!("flush fejlede: {}", e)))?;
+        .map_err(|e| HttpError(format!("flush failed: {}", e)))?;
 
-    // Laes hele svaret. "connection: close" -> serveren lukker ved slut, saa
-    // read_to_end returnerer naar body'en er fuld. Read-timeouten braekker os
-    // ud hvis serveren aldrig svarer.
+    // Read the whole response. "connection: close" -> the server closes at the
+    // end, so read_to_end returns once the body is complete. The read timeout
+    // breaks us out if the server never answers.
     let mut raw = Vec::new();
     stream
         .read_to_end(&mut raw)
-        .map_err(|e| HttpError(format!("laes fejlede: {}", e)))?;
+        .map_err(|e| HttpError(format!("read failed: {}", e)))?;
 
     parse_response(&raw)
 }
 
 fn parse_response(raw: &[u8]) -> Result<Response, HttpError> {
-    // Find slutningen af headerne: "\r\n\r\n".
+    // Find the end of the headers: "\r\n\r\n".
     let sep = find_subslice(raw, b"\r\n\r\n");
     let (head, body_bytes) = match sep {
         Some(idx) => (&raw[..idx], &raw[idx + 4..]),
         None => {
-            // Nogle simple servere kan bruge bare "\n\n".
+            // Some simple servers may use just "\n\n".
             match find_subslice(raw, b"\n\n") {
                 Some(idx) => (&raw[..idx], &raw[idx + 2..]),
-                None => return Err(HttpError("ufuldstaendigt HTTP-svar".to_string())),
+                None => return Err(HttpError("incomplete HTTP response".to_string())),
             }
         }
     };
@@ -202,13 +214,13 @@ fn parse_response(raw: &[u8]) -> Result<Response, HttpError> {
     let mut lines = head_str.split("\r\n").flat_map(|l| l.split('\n'));
     let status_line = lines
         .next()
-        .ok_or_else(|| HttpError("tom statuslinje".to_string()))?;
+        .ok_or_else(|| HttpError("empty status line".to_string()))?;
     // "HTTP/1.1 200 OK" -> 200
     let status = status_line
         .split_whitespace()
         .nth(1)
         .and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| HttpError(format!("kunne ikke laese status fra {:?}", status_line)))?;
+        .ok_or_else(|| HttpError(format!("could not read status from {:?}", status_line)))?;
 
     let body = String::from_utf8_lossy(body_bytes).into_owned();
     Ok(Response { status, body })

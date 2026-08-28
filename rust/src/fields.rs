@@ -1,40 +1,41 @@
-//! Tilladelseslisten, `rens`, `iso` og default-vaerdier fra miljoevariabler.
+//! The allowlist, `strip`, `iso` and defaults derived from environment variables.
 //!
-//! De ligger samlet her fordi baade [`crate::client`] og [`crate::spool`]
-//! deler nogle af dem (`MAX_BATCH`/`MAX_BYTES`) - een modul undgaar en
-//! cirkulaer afhaengighed, praecis som `Fields.java` i Java-klienten og
-//! `functions.php` i PHP-klienten.
+//! They live together here because both [`crate::client`] and [`crate::spool`]
+//! share some of them (`MAX_BATCH`/`MAX_BYTES`) - a single module avoids a
+//! circular dependency, exactly like `Fields.java` in the Java client and
+//! `functions.php` in the PHP client.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::json::Value;
 
-/// Klientens version, sendt i user-agent.
-pub const VERSION: &str = "0.1.0";
+/// The client's version, sent in the user-agent.
+pub const VERSION: &str = "0.2.0";
 
-/// Hvor ofte vi hoejst proever at toemme spoolen af os selv (sekunder).
+/// How often, at most, we try to drain the spool by ourselves (seconds).
 pub const SPOOL_INTERVAL_S: f64 = 60.0;
 
-/// Hvor laenge afslutningen venter paa at start-kaldets id lander (sekunder).
-/// Kun baggrundstraaden venter - kalderen er for laengst videre.
+/// How long the completion waits for the start call's id to land (seconds).
+/// Only the background thread waits - the caller is long gone.
 pub const ID_WAIT_S: f64 = 3.0;
 
-/// Serverens loft paa een `POST /v1/calls/complete`.
+/// The server's cap on a single `POST /v1/calls/complete`.
 pub const MAX_BATCH: usize = 500;
 
-/// Loft paa spoolfilen. Er batchwatch nede i en uge, skal en travl pipeline
-/// ikke fylde brugerens disk op. Naar loftet er naaet, tabes maalingen - og
-/// det er det rigtige valg: hans maskine er ikke vores lager.
+/// Cap on the spool file. If batchwatch is down for a week, a busy pipeline
+/// must not fill up the user's disk. When the cap is reached the measurement
+/// is dropped - and that is the right choice: his machine is not our storage.
 pub const MAX_BYTES: u64 = 5 * 1024 * 1024;
 
-/// Feltnavne der maa forlade maskinen. Alt andet findes ikke i kroppen.
-/// Testen `no_content.rs` holder listen fast. Samme felter som Python-,
-/// Go-, Java-, TypeScript-, Ruby-, PHP- og .NET-klienterne.
+/// Field names that may leave the machine. Everything else does not exist in
+/// the body. The `no_content.rs` test holds the list fixed. Same fields as the
+/// Python, Go, Java, TypeScript, Ruby, PHP and .NET clients.
 ///
-/// De fire sidste (acted_verdict, deadline_s, quoted_p50_s, quoted_p90_s) er
-/// udfaldsmaalingen (#101): raadet vi selv gav, haeftet paa den senere
-/// afslutning saa SERVEREN kan sammenholde sin egen maalte varighed med hvad
-/// vi lovede. Alt er tal og en beslutning vi selv traf - ingen ny PII.
+/// The last four (acted_verdict, deadline_s, quoted_p50_s, quoted_p90_s) are
+/// the verdict-accuracy measurement (#101): the advice we gave ourselves,
+/// attached to the later completion so the SERVER can compare its own measured
+/// duration with what we promised. Everything is numbers and a decision we made
+/// ourselves - no new PII.
 pub const ALLOWED_FIELDS: [&str; 16] = [
     "provider",
     "model",
@@ -54,47 +55,47 @@ pub const ALLOWED_FIELDS: [&str; 16] = [
     "quoted_p90_s",
 ];
 
-/// Oversaet et max_wait til sekunder, eller `None` hvis vi ikke kan tyde det.
+/// Translate a max_wait into seconds, or `None` if we cannot make sense of it.
 ///
-/// Kalderen skriver typisk "15m", "1h", "30s" eller "2d" - samme sprog som
-/// `/v1/should-i-batch` selv tager imod. Et blankt tal laeses som sekunder.
-/// Kan vi ikke tyde det, sender vi hellere `None` end et gaet (regel #30).
-pub fn sekunder(max_wait: &str) -> Option<f64> {
+/// The caller typically writes "15m", "1h", "30s" or "2d" - the same language
+/// `/v1/should-i-batch` itself accepts. A bare number is read as seconds. If we
+/// cannot make sense of it, we send `None` rather than a guess (rule #30).
+pub fn parse_seconds(max_wait: &str) -> Option<f64> {
     let s = max_wait.trim().to_ascii_lowercase();
     if s.is_empty() {
         return None;
     }
-    let sidste = s.chars().last().unwrap();
-    let (tal, mult) = match sidste {
+    let last = s.chars().last().unwrap();
+    let (number, mult) = match last {
         's' => (&s[..s.len() - 1], 1.0),
         'm' => (&s[..s.len() - 1], 60.0),
         'h' => (&s[..s.len() - 1], 3600.0),
         'd' => (&s[..s.len() - 1], 86400.0),
         _ => (s.as_str(), 1.0),
     };
-    tal.trim().parse::<f64>().ok().map(|n| n * mult)
+    number.trim().parse::<f64>().ok().map(|n| n * mult)
 }
 
-/// Er `name` paa tilladelseslisten?
+/// Is `name` on the allowlist?
 pub fn is_allowed(name: &str) -> bool {
     ALLOWED_FIELDS.contains(&name)
 }
 
-/// Fjern alt der ikke staar paa tilladelseslisten.
+/// Drop everything that is not on the allowlist.
 ///
-/// Sidste stop foer netvaerket. Selv om ingen offentlig metode tager imod
-/// fritekst, skal DENNE funktion vaere det sted man kan pege paa naar nogen
-/// spoerger "hvordan ved I at en prompt ikke kan slippe ud". Raekkefoelgen
-/// bevares, saa en `null` aldrig forsvinder undervejs.
-pub fn rens(krop: Vec<(String, Value)>) -> Vec<(String, Value)> {
-    krop.into_iter().filter(|(k, _)| is_allowed(k)).collect()
+/// Last stop before the network. Even though no public method accepts free
+/// text, THIS function must be the place you can point at when someone asks
+/// "how do you know a prompt cannot escape". Order is preserved, so a `null`
+/// never disappears along the way.
+pub fn strip(body: Vec<(String, Value)>) -> Vec<(String, Value)> {
+    body.into_iter().filter(|(k, _)| is_allowed(k)).collect()
 }
 
-/// ISO-8601 UTC, sekundoploesning med et efterstillet `Z` - som de andre
-/// klienter. `ts` er sekunder siden epoch.
+/// ISO-8601 UTC, second resolution with a trailing `Z` - like the other
+/// clients. `ts` is seconds since epoch.
 pub fn iso(ts: f64) -> String {
-    // Vi undgaar en dato-crate ved at regne den gregorianske dato ud i haanden
-    // fra sekunder-siden-epoch. Formatet er fast: YYYY-MM-DDTHH:MM:SSZ.
+    // We avoid a date crate by computing the Gregorian date by hand from
+    // seconds-since-epoch. The format is fixed: YYYY-MM-DDTHH:MM:SSZ.
     let secs = ts as i64;
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
@@ -108,9 +109,9 @@ pub fn iso(ts: f64) -> String {
     )
 }
 
-/// Nuvaerende tid som sekunder siden epoch (float). Monotont er ikke noedvendigt
-/// her - tidsstemplerne skal vaere vaegur-tid, og spool-intervallet taaler et
-/// spring fint.
+/// Current time as seconds since epoch (float). Monotonic is not required here
+/// - the timestamps must be wall-clock time, and the spool interval tolerates a
+/// jump just fine.
 pub fn now_s() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -118,9 +119,9 @@ pub fn now_s() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// Howard Hinnant's `civil_from_days`: dage-siden-epoch (1970-01-01) til
-/// (aar, maaned, dag). Gaelder for hele det proleptiske gregorianske
-/// kalenderomraade og haandterer skudaar korrekt uden en dato-crate.
+/// Howard Hinnant's `civil_from_days`: days-since-epoch (1970-01-01) to
+/// (year, month, day). Valid across the whole proleptic Gregorian calendar
+/// range and handles leap years correctly without a date crate.
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -135,7 +136,62 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (year, m, d)
 }
 
-/// Standard-URL: `$BATCHWATCH_URL` ellers `https://batchwatch.dev`.
+// --------------------------------------------------------------- idempotency
+//
+// The die-and-reflush problem: the process dies with a completed measurement on
+// disk, starts again and replays it. If the first attempt already got through,
+// the replay must NOT count the same job twice - a duplicate row drags the
+// percentiles (the whole product) toward the slow tail, because the slow calls
+// are precisely the ones that time out and get sent again.
+//
+// The fix is an Idempotency-Key that the server dedups on. The rule that makes
+// it work: the key is DERIVED FROM THE MEASUREMENT, deterministically, so the
+// replay reconstructs exactly the same key as the first attempt. A fresh key at
+// send time (a UUID per call) would give the replay a DIFFERENT key, the server
+// would see two different ones, and nothing would be deduped. The key is a pure
+// function of the measurement's content - the record IS its own stored key
+// material, carried on the spool line without a schema change.
+//
+// The scheme follows backfill.py's send(): a readable, named string built from
+// the identifying fields; printable ASCII with no control chars, so the
+// server's key contract (non-empty, <=255, no control chars) always holds.
+
+/// Read a string field from a record, or "" if it is missing / not a string.
+fn str_field(body: &[(String, Value)], key: &str) -> String {
+    body.iter()
+        .find(|(k, _)| k == key)
+        .and_then(|(_, v)| v.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Per-record key for `POST /v1/calls` (the start call).
+pub fn idem_start(body: &[(String, Value)]) -> String {
+    format!(
+        "bw-start-{}-{}-{}",
+        str_field(body, "provider"),
+        str_field(body, "model"),
+        str_field(body, "started_at")
+    )
+}
+
+/// Per-request key for `POST /v1/calls/complete`. Derived from the group being
+/// sent, exactly like backfill.py: a single record is just a group of one. A
+/// replay of the SAME records chunks them identically (the spool preserves
+/// order), so the same request carries the same key.
+pub fn idem_complete(group: &[Vec<(String, Value)>]) -> Option<String> {
+    let first = group.first()?;
+    let last = group.last()?;
+    Some(format!(
+        "bw-complete-{}-{}-{}-{}",
+        str_field(first, "provider"),
+        str_field(first, "started_at"),
+        group.len(),
+        str_field(last, "ended_at")
+    ))
+}
+
+/// Default URL: `$BATCHWATCH_URL` or `https://batchwatch.dev`.
 pub fn standard_url() -> String {
     match std::env::var("BATCHWATCH_URL") {
         Ok(v) if !v.is_empty() => v,
@@ -143,7 +199,7 @@ pub fn standard_url() -> String {
     }
 }
 
-/// Standard-timeout i sekunder: `$BATCHWATCH_TIMEOUT` ellers `2.0`.
+/// Default timeout in seconds: `$BATCHWATCH_TIMEOUT` or `2.0`.
 pub fn standard_timeout() -> f64 {
     match std::env::var("BATCHWATCH_TIMEOUT") {
         Ok(v) if !v.is_empty() => v.parse::<f64>().unwrap_or(2.0),
@@ -151,15 +207,15 @@ pub fn standard_timeout() -> f64 {
     }
 }
 
-/// Standard-spool-sti. `$BATCHWATCH_SPOOL` styrer den:
-/// - sat og ikke-tom -> den sti
-/// - sat og tom -> `None` (spooling fra)
-/// - ikke sat -> en fil i temp-mappen
+/// Default spool path. `$BATCHWATCH_SPOOL` controls it:
+/// - set and non-empty -> that path
+/// - set and empty -> `None` (spooling off)
+/// - unset -> a file in the temp directory
 pub fn standard_spool() -> Option<String> {
     match std::env::var("BATCHWATCH_SPOOL") {
         Ok(v) => {
             if v.is_empty() {
-                None // tom streng slaar spoolen fra
+                None // an empty string turns the spool off
             } else {
                 Some(v)
             }

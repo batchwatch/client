@@ -1,14 +1,14 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  Maven-byggefil for real-world installering, NAAR klienten en dag udgives.
-  Den er IKKE noedvendig for at kompilere eller teste: suiten koerer paa den
-  noegne JDK med
+  Maven build file for a real-world install, WHEN the client is one day
+  published. It is NOT required to compile or test: the suite runs on the bare
+  JDK with
 
       javac -d out $(find . -name '*.java')
       java -cp out dev.batchwatch.tests.RunAll
 
-  Ingen afhaengigheder - hverken til drift eller test. HTTP er java.net.http,
-  JSON er en lille hjemmerullet skriver/laeser, og testrunneren er vores egen.
+  No dependencies - neither for runtime nor test. HTTP is java.net.http, JSON is
+  a small hand-rolled writer/reader, and the test runner is our own.
 -->
 <project xmlns="http://maven.apache.org/POM/4.0.0"
          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
@@ -17,7 +17,7 @@
 
     <groupId>dev.batchwatch</groupId>
     <artifactId>batchwatch-client</artifactId>
-    <version>0.1.0</version>
+    <version>0.2.0</version>
     <packaging>jar</packaging>
 
     <name>batchwatch Java client</name>
@@ -36,7 +36,7 @@
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     </properties>
 
-    <!-- Ingen <dependencies>: klienten koerer paa den noegne JDK. -->
+    <!-- No <dependencies>: the client runs on the bare JDK. -->
 
     <build>
         <sourceDirectory>src/main/java</sourceDirectory>
