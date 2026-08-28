@@ -11,7 +11,14 @@
     "noEmit": true,
     "allowImportingTsExtensions": true,
     "verbatimModuleSyntax": true,
-    "types": []
+    /* ["node"], not []. src/spool.ts imports node:fs, and an empty `types`
+       tells TypeScript to load NO @types packages at all - so @types/node was
+       installed, ignored, and `tsc` failed with "Cannot find module
+       'node:fs'". `npm run build` therefore exited non-zero, which in
+       publish.yml runs BEFORE `npm publish`: the npm release would have
+       failed on the tag, after the other registries had already published.
+       Caught by dry-running the build against the staged public tree. */
+    "types": ["node"]
   },
   "include": ["src/**/*.ts", "test/**/*.ts"]
 }
