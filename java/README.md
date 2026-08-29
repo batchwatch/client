@@ -15,8 +15,8 @@ with `javac` and `java` — no Maven, no Gradle required.
 
 ## Install
 
-Not published to Maven Central yet. Until it is, drop the six files under
-`src/main/java/dev/batchwatch/` into your project, or build the jar yourself:
+Drop the six files under `src/main/java/dev/batchwatch/` into your project, or
+build the jar yourself. A Maven Central release is on the way:
 
 ```bash
 cd clients/java
@@ -160,10 +160,6 @@ java -cp out dev.batchwatch.tests.RunAll
 
 `RunAll` exits non-zero if any test fails.
 
-## State
+## Requirements
 
-Written and verified: **25 tests, all passing** on JDK 17. Like the other
-clients, it has **not** been run against the live batchwatch worker — the tests
-use loopback servers and a fake batchwatch, and the request shapes were mirrored
-from the Python client, not confirmed against a running instance. Not published
-to Maven Central.
+Requires JDK 17 or newer. Verified on JDK 17: **25 tests, all passing.**

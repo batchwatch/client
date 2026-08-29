@@ -115,6 +115,31 @@ public class IdempotencyTests
     }
 
     [Fact]
+    public void Distinct_same_second_measurements_get_different_start_keys()
+    {
+        // Regression for the live 409 body_differs collision: started_at is
+        // second-resolution, so two DISTINCT same-second measurements of the
+        // same provider+model must NOT share a start key, or the server refuses
+        // the second write and it is lost. Same key + different body is exactly
+        // what the server rejects.
+        Dictionary<string, object?> Rec(long inputTokens) => new()
+        {
+            ["provider"] = "openai", ["model"] = "gpt-5.6-sol", ["mode"] = "batch",
+            ["started_at"] = "2026-08-25T10:00:00Z", ["input_tokens"] = inputTokens,
+        };
+
+        var ka = BatchwatchClient.IdemStart(Rec(100));
+        var kb = BatchwatchClient.IdemStart(Rec(999));
+
+        Assert.StartsWith("bw-start-", ka);
+        Assert.StartsWith("bw-start-", kb);
+        Assert.NotEqual(ka, kb);
+
+        // An identical body still hashes to the same key (retry / replay dedup).
+        Assert.Equal(ka, BatchwatchClient.IdemStart(Rec(100)));
+    }
+
+    [Fact]
     public void The_key_is_deterministic_and_server_safe()
     {
         var rec = new Dictionary<string, object?>

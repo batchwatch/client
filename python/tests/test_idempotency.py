@@ -112,3 +112,31 @@ def test_the_key_is_deterministic_without_sending():
     for k in (_idem_start(record), _idem_complete([record])):
         assert 0 < len(k) <= 255
         assert all(ord(c) >= 0x20 and ord(c) != 0x7f for c in k)
+
+
+def test_distinct_same_second_measurements_get_different_start_keys():
+    """Regression for the live 409 body_differs collision.
+
+    started_at is second-resolution, so two DISTINCT same-second measurements
+    of the same provider+model must NOT share a start key, or the server
+    refuses the second write and it is lost (same key + different body is
+    exactly what the server rejects). Hashing the full body keeps them apart,
+    while an identical body still hashes the same so #30's exactly-once
+    guarantee holds.
+    """
+    def rec(input_tokens):
+        return {"provider": "openai", "model": "gpt-5.6-sol", "mode": "batch",
+                "started_at": "2026-08-25T10:00:00Z",
+                "input_tokens": input_tokens}
+
+    key_a = _idem_start(rec(100))
+    key_b = _idem_start(rec(999))
+    assert key_a.startswith("bw-start-") and key_b.startswith("bw-start-"), (
+        "keys lost the readable prefix: %r / %r" % (key_a, key_b))
+    assert key_a != key_b, (
+        "two distinct same-second measurements shared a start key (%r) - the "
+        "server would 409 the second and drop it" % (key_a,))
+
+    # An identical body still hashes to the same key (retry / replay dedup).
+    assert _idem_start(rec(100)) == key_a, (
+        "an identical body produced a different key - dedup would break")

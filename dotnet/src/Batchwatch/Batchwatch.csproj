@@ -13,7 +13,7 @@
        get tried. -->
   <PropertyGroup>
     <PackageId>Batchwatch</PackageId>
-    <Version>0.2.0</Version>
+    <Version>0.2.1</Version>
     <Authors>Andreas Graae</Authors>
     <Description>Client for batchwatch.dev - measure queue time on LLM batch APIs without ever blocking your job.</Description>
     <PackageTags>llm;batch;openai;anthropic;queue;latency;observability</PackageTags>

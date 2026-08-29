@@ -30,6 +30,7 @@
 #       # ...
 #       t.done(output_tokens: 4519)
 #     end
+require "digest"
 require "json"
 require "net/http"
 require "uri"
@@ -39,7 +40,7 @@ require "time"
 require_relative "spool"
 
 module Batchwatch
-  VERSION = "0.2.0"
+  VERSION = "0.2.1"
 
   # How often, at most, we try to drain the spool on our own.
   SPOOL_INTERVAL_S = 60.0
@@ -120,10 +121,31 @@ module Batchwatch
   end
   private_class_method :idem_field
 
+  # A short, stable content hash of a record. Hex SHA-256 (first 16 bytes) of
+  # the record's canonical JSON, serialised in the same insertion order the
+  # client sends on the wire - so the same record hashes to the same value
+  # every time, on every run, and a replay reconstructs it exactly. Printable
+  # ASCII, no control characters, well within the server's 255-char key limit.
+  def self.content_hash(body)
+    Digest::SHA256.hexdigest(JSON.generate(body))[0, 32]
+  end
+  private_class_method :content_hash
+
   # Per-record key for POST /v1/calls (the start call).
+  #
+  # Keeps the readable provider/model prefix for logs, then a content hash of
+  # the full (sanitized) start body. started_at is second-resolution, so two
+  # DISTINCT measurements of the same provider+model within one second would
+  # otherwise share a key - and the server refuses a reused key that carries a
+  # different body (409 body_differs), silently dropping the second measurement.
+  # Hashing the whole body keeps distinct measurements apart; an identical body
+  # (a retry or a die-and-reflush replay) still hashes the same and dedupes, so
+  # #30 holds. This key is only ever computed live at the start POST, never
+  # reconstructed from a spool line, so idem_complete's cross-client
+  # spool-replay key format is untouched.
   def self.idem_start(body)
     "bw-start-#{idem_field(body, 'provider')}-#{idem_field(body, 'model')}-" \
-      "#{idem_field(body, 'started_at')}"
+      "#{content_hash(body)}"
   end
 
   # Per-request key for POST /v1/calls/complete. Derived from the group being

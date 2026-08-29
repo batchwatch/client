@@ -15,8 +15,8 @@ standard libraries. `Cargo.toml` has an empty `[dependencies]`.
 
 ## Install
 
-Not published to crates.io yet. Until it is, add it as a path or git
-dependency — it has no third-party imports, so nothing else is pulled in:
+Add it as a path or git dependency — it has no third-party imports, so nothing
+else is pulled in. A crates.io release is on the way:
 
 ```toml
 # Cargo.toml
@@ -30,7 +30,7 @@ batchwatch = { git = "https://github.com/batchwatch/client", branch = "main" }
 ```rust
 use batchwatch::{Batchwatch, Options, TrackOpts, DoneOpts, Advice};
 
-let bw = Batchwatch::new(Options::default().token("tk_...")); // falls back to $BATCHWATCH_TOKEN
+let bw = Batchwatch::new(Options::default().token("bw_...")); // falls back to $BATCHWATCH_TOKEN
 
 // 1. before you submit — does this belong in the queue?
 if bw.should_batch("gpt-5.6-sol", Advice::default().max_wait("15m")) {
@@ -187,17 +187,14 @@ connection-refused path. The allowlist and fail-open tests carry positive
 controls, so a client that sent nothing at all would fail them rather than
 pass.
 
-## What is missing before release
+## Requirements
 
-- Nothing has run against the live batchwatch worker. The tests use loopback
-  servers and a fake batchwatch; the request shapes were mirrored from the
-  Python, Go and Java clients, not confirmed against a running instance.
-- Only exercised on rustc 1.63 / cargo 1.65. `rust-version` claims 1.63 on the
-  strength of the syntax used (`OnceLock` is avoided for exactly this reason),
-  not a full test matrix.
-- Not on crates.io — needs a name reservation and a publish workflow.
-- No CI job builds or tests `clients/` yet.
-- `http://`-only until TLS is solved (see above).
+Minimum supported Rust version: 1.63 (`OnceLock` is avoided so 1.63 stays the
+floor). Tested on rustc 1.63 / cargo 1.65.
+
+The client speaks **`http://` only** until TLS lands in the standard library —
+see the TLS section above. Point it at a local TLS-terminating proxy in front of
+`batchwatch.dev`, or a plaintext ingress you control, and it delivers directly.
 
 ## Licence
 

@@ -12,15 +12,15 @@ No dependencies. The standard library — `net/http`, `json`, `uri`, `socket`,
 
 ## Install
 
-Not published to RubyGems yet. Until it is, point your `Gemfile` at the
-subdirectory:
+Point your `Gemfile` at the subdirectory:
 
 ```ruby
 gem "batchwatch", git: "https://github.com/batchwatch/client",
                   glob: "clients/ruby/*.gemspec"
 ```
 
-or vendor the three files under `lib/` — they have no third-party imports.
+or vendor the three files under `lib/` — they have no third-party imports. A
+RubyGems release is on the way.
 
 ## Two lines
 
@@ -167,15 +167,9 @@ the thing under test is network behaviour, so the network should be in the
 test. The allowlist and fail-open tests carry positive controls, so a client
 that sent nothing at all would fail them rather than pass.
 
-## What is not verified
+## Requirements
 
-- **No live round-trip.** The suite runs against loopback servers and a fake
-  batchwatch; the request shapes were mirrored from the verified Python client,
-  not confirmed against a running batchwatch worker.
-- **Ruby 3.1.2 only.** `required_ruby_version` claims `>= 3.0` on the strength
-  of the syntax used, not a test matrix. Only 3.1.2 has actually been run.
-- **Not on RubyGems.** No `gem build`/`gem push` has been performed; the
-  gemspec is written but publishing is unverified.
+Requires Ruby 3.0 or newer. Tested on 3.1.
 
 ## Licence
 

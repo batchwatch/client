@@ -16,7 +16,7 @@
  * ```ts
  * import { Batchwatch } from 'batchwatch';
  *
- * const bw = new Batchwatch({ token: 'tk_...' });
+ * const bw = new Batchwatch({ token: 'bw_...' });
  *
  * if (await bw.shouldBatch('gpt-5.6-sol', { maxWait: '15m' })) {
  *   const job = await openai.batches.create(...);
@@ -30,9 +30,11 @@
  * Node 20+ and Deno. Standard library only - no dependencies.
  * Verified on Node 24; Deno support is written for but not yet exercised.
  */
+import { createHash } from 'node:crypto';
+
 import { MAX_BATCH, Spool } from './spool.ts';
 
-export const VERSION = '0.2.0';
+export const VERSION = '0.2.1';
 
 /* Field names that are allowed to leave the machine. Nothing else exists in
  * the body. The test/no-content.test.ts test pins the list down.
@@ -239,9 +241,32 @@ function iso(d: Date): string {
  * server's key contract (non-empty, <=255 chars, no control chars) holds.
  */
 
-/** Per-record key for `POST /v1/calls` (the start call). */
+/** A short, stable content hash of a record.
+ *
+ * Hex SHA-256 (first 16 bytes) of the record's canonical JSON, serialised in
+ * the same insertion order the client sends on the wire - so the same record
+ * hashes to the same value every time, on every run, and a replay reconstructs
+ * it exactly. Printable ASCII, no control chars, well within the server's
+ * 255-char key limit. `node:crypto` is a standard-library module, so this adds
+ * no dependency. */
+function contentHash(body: Body): string {
+  return createHash('sha256').update(JSON.stringify(body)).digest('hex').slice(0, 32);
+}
+
+/** Per-record key for `POST /v1/calls` (the start call).
+ *
+ * Keeps the readable provider/model prefix for logs, then a content hash of the
+ * full (cleaned) start body. started_at is second-resolution, so two DISTINCT
+ * measurements of the same provider+model within one second would otherwise
+ * share a key - and the server refuses a reused key that carries a different
+ * body (409 body_differs), silently dropping the second measurement. Hashing
+ * the whole body keeps distinct measurements apart; an identical body (a retry
+ * or a die-and-reflush replay) still hashes the same and dedups, so #30 holds.
+ * This key is only ever computed live at the start POST, never reconstructed
+ * from a spool line, so it does not affect idemComplete's cross-client
+ * spool-replay key format. */
 export function idemStart(body: Body): string {
-  return `bw-start-${body['provider']}-${body['model']}-${body['started_at']}`;
+  return `bw-start-${body['provider']}-${body['model']}-${contentHash(body)}`;
 }
 
 /** Per-request key for `POST /v1/calls/complete`.

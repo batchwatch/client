@@ -12,12 +12,12 @@ No dependencies. The standard library — `net/http`, `encoding/json`, `os`,
 
 ## Install
 
-Not published to a module proxy yet. Until it is, add the module to your
-`go.mod`:
+Add the module to your `go.mod` straight from the repo:
 
     go get github.com/batchwatch/client/go@main
 
-or vendor the four `.go` files — they have no third-party imports.
+or vendor the four `.go` files — they have no third-party imports. A tagged
+release for a stable import path is on the way.
 
 ```go
 import batchwatch "github.com/batchwatch/client/go"

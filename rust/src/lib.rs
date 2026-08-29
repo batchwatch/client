@@ -19,7 +19,7 @@
 //! ```no_run
 //! use batchwatch::{Batchwatch, Options, TrackOpts, DoneOpts, Advice};
 //!
-//! let bw = Batchwatch::new(Options::default().token("tk_..."));
+//! let bw = Batchwatch::new(Options::default().token("bw_..."));
 //! if bw.should_batch("gpt-5.6-sol", Advice::default().max_wait("15m")) {
 //!     // queue it
 //! }

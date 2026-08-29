@@ -140,7 +140,7 @@ public sealed class BatchwatchClient : IDisposable
        one in the User-Agent, so a support question arrives with a version
        that was never released. Bump both, or better: make the csproj the
        only home the day someone is in this file with time to spare. */
-    public const string Version = "0.2.0";
+    public const string Version = "0.2.1";
 
     /* Field names that may leave the machine. Nothing else exists in the body.
      * NoContentTests pins the list.
@@ -675,10 +675,36 @@ public sealed class BatchwatchClient : IDisposable
             ? v.GetString() ?? string.Empty
             : string.Empty;
 
-    /// <summary>Per-record key for POST /v1/calls (the start call).</summary>
+    /// <summary>
+    /// A short, stable content hash of a record. Hex SHA-256 (first 16 bytes) of
+    /// the record's canonical JSON, which the client serialises in a fixed field
+    /// order - so the same record hashes to the same value every time, on every
+    /// run, and a replay reconstructs it exactly. Printable ASCII, no control
+    /// characters, well within the server's 255-char key limit.
+    /// </summary>
+    private static string ContentHash(IReadOnlyDictionary<string, object?> body)
+    {
+        var json = JsonSerializer.Serialize(body, JsonOpts.Default);
+        var digest = System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(json));
+        return Convert.ToHexString(digest, 0, 16).ToLowerInvariant();
+    }
+
+    /// <summary>
+    /// Per-record key for POST /v1/calls (the start call). Keeps the readable
+    /// provider/model prefix for logs, then a content hash of the full start
+    /// body. started_at is second-resolution, so two DISTINCT measurements of
+    /// the same provider+model within one second would otherwise share a key -
+    /// and the server refuses a reused key that carries a different body (409
+    /// body_differs), silently dropping the second measurement. Hashing the
+    /// whole body keeps distinct measurements apart; an identical body (a retry
+    /// or a die-and-reflush replay) still hashes the same and dedups, so #30
+    /// holds. This key is only ever computed live at the start POST, never
+    /// reconstructed from a spool line, so it does not affect the cross-client
+    /// spool-replay key format.
+    /// </summary>
     internal static string IdemStart(IReadOnlyDictionary<string, object?> body)
         => "bw-start-" + IdemField(body, "provider") + "-" + IdemField(body, "model")
-            + "-" + IdemField(body, "started_at");
+            + "-" + ContentHash(body);
 
     /// <summary>
     /// Per-request key for POST /v1/calls/complete from a single record dict

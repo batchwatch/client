@@ -112,4 +112,28 @@ class TestIdempotency < Minitest::Test
       assert_nil k[/[\x00-\x1f\x7f]/], "the key has a control character"
     end
   end
+
+  def test_distinct_same_second_measurements_get_different_start_keys
+    # Regression for the live 409 body_differs collision: started_at is
+    # second-resolution, so two DISTINCT same-second measurements of the same
+    # provider+model must NOT share a start key, or the server refuses the
+    # second write and it is lost. Same key + different body is exactly what the
+    # server rejects.
+    rec = lambda do |input_tokens|
+      { "provider" => "openai", "model" => "gpt-5.6-sol", "mode" => "batch",
+        "started_at" => "2026-08-25T10:00:00Z", "input_tokens" => input_tokens }
+    end
+
+    key_a = Batchwatch.idem_start(rec.call(100))
+    key_b = Batchwatch.idem_start(rec.call(999))
+    assert key_a.start_with?("bw-start-") && key_b.start_with?("bw-start-"),
+           "keys lost the readable prefix: #{key_a} / #{key_b}"
+    refute_equal key_a, key_b,
+                 "two distinct same-second measurements shared a start key " \
+                 "(#{key_a}) - the server would 409 the second and drop it"
+
+    # An identical body still hashes to the same key (retry / replay dedup).
+    assert_equal key_a, Batchwatch.idem_start(rec.call(100)),
+                 "an identical body produced a different key - dedup would break"
+  end
 end

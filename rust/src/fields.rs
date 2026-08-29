@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::json::Value;
 
 /// The client's version, sent in the user-agent.
-pub const VERSION: &str = "0.2.0";
+pub const VERSION: &str = "0.2.1";
 
 /// How often, at most, we try to drain the spool by ourselves (seconds).
 pub const SPOOL_INTERVAL_S: f64 = 60.0;
@@ -165,13 +165,49 @@ fn str_field(body: &[(String, Value)], key: &str) -> String {
         .to_string()
 }
 
+// The key must be a pure function of the WHOLE record, not just a few of its
+// fields. started_at is second-resolution, so two DISTINCT measurements of the
+// same provider+model within one second would otherwise share a start key - and
+// the server refuses a reused key that carries a different body (409
+// body_differs), silently dropping the second measurement. A busy pipeline
+// finishing several same-model calls in a second is exactly the case that
+// matters, so the start key folds in a content hash of the full (stripped)
+// start body. Identical bodies still hash the same, so a genuine retry or a
+// die-and-reflush replay reconstructs the same key and dedups; different bodies
+// get different keys and both land.
+
+/// A short, stable content hash of a record.
+///
+/// FNV-1a over the record's canonical JSON, which the client writes in a fixed
+/// (insertion) field order - so the same record hashes to the same 16-hex-digit
+/// value every time, on every run, and a replay reconstructs it exactly. No
+/// crypto crate (this client is std-only by rule - see `Cargo.toml`); FNV-1a is
+/// more than enough to keep two distinct same-second bodies apart. Printable
+/// ASCII, no control chars, well within the server's 255-char key limit.
+fn content_hash(body: &[(String, Value)]) -> String {
+    // Write the exact bytes the client would send, in the exact field order.
+    let canonical = crate::json::write(&Value::Object(body.to_vec()));
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325; // FNV offset basis
+    for b in canonical.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3); // FNV prime
+    }
+    format!("{:016x}", h)
+}
+
 /// Per-record key for `POST /v1/calls` (the start call).
+///
+/// Keeps the readable provider/model prefix for logs, then a content hash of
+/// the full (stripped) start body so two distinct measurements in the same
+/// second do not collide. The hash is computed live at the start POST only and
+/// never reconstructed from a spool line, so `idem_complete`'s cross-client
+/// spool-replay key format is untouched.
 pub fn idem_start(body: &[(String, Value)]) -> String {
     format!(
         "bw-start-{}-{}-{}",
         str_field(body, "provider"),
         str_field(body, "model"),
-        str_field(body, "started_at")
+        content_hash(body)
     )
 }
 

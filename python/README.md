@@ -11,18 +11,19 @@ Standard library only. No dependencies, and none planned.
 
 ## Install
 
-Not published to PyPI yet. Until it is:
+Install straight from the repo:
 
     pip install git+https://github.com/batchwatch/client#subdirectory=python
 
-or copy `src/batchwatch/` into your project — it is two files.
+or copy `src/batchwatch/` into your project — it is two files. A PyPI release is
+on the way.
 
 ## Two lines
 
 ```python
 from batchwatch import Batchwatch
 
-bw = Batchwatch(token="tk_...")        # token optional; falls back to $BATCHWATCH_TOKEN
+bw = Batchwatch(token="bw_...")        # token optional; falls back to $BATCHWATCH_TOKEN
 
 # 1. before you submit — does this belong in the queue?
 if bw.should_batch("gpt-5.6-sol", max_wait="15m"):
@@ -39,6 +40,94 @@ with bw.track("gpt-5.6-sol", input_tokens=9720) as t:
 Get a key with no email and no card:
 
     curl -X POST https://batchwatch.dev/v1/keys -d '{"label":"my pipeline"}'
+
+## The deadline guard — batch when you can, sync when you must
+
+Batch is half the price, but a queue that misses your deadline can take down a
+product. `bw.batch(...)` gets you both: it runs your batch, watches the clock,
+and if the batch has not finished by your deadline it cancels it and runs your
+synchronous fallback instead — so your job always gets an answer, on time.
+
+```python
+with bw.batch("gpt-5.6-sol", deadline="15m",
+              on_deadline=lambda: client.chat.completions.create(...)) as job:
+    job.submit(lambda: client.batches.create(...))
+result = job.result()
+```
+
+You hand over two callables — the batch-create and the sync fallback — and the
+client runs them. It never sees or builds your provider payload; there is no
+field for it, exactly as with `track()`. If the batch finishes in time you get
+its result; if the deadline fires you get the fallback's result.
+
+Every fallback is a **measured prediction outcome**: "batching would have missed
+— running sync was right." It goes down the same accuracy path `should_batch()`
+already feeds, so the server can score how often the guard was needed. Nothing
+new leaves the machine.
+
+`deadline` speaks the same duration language as `should_batch`'s `max_wait` —
+`"15m"`, `"6h"`, `"30s"`, a bare number of seconds, or `None` for no guard. The
+defaults duck-type the OpenAI / Anthropic batch shape; a different provider
+passes `poll=` / `cancel=` / `result_of=` callables.
+
+### The poll loop is ours, not yours
+
+`result()` owns the wait so you do not write the same sleep/backoff loop
+everyone else does. It polls with **exponential backoff and jitter**, never
+faster than a **rate-limit floor** (a naive one-second loop against a 24-hour
+job is 86,400 requests and an angry provider) and never slower than a ceiling.
+The **first** interval is informed by the model's own **measured p50** — no
+reason to poll every five seconds against a model whose median queue time is
+forty minutes — and reading that p50 **fails open**: if batchwatch is
+unreachable, polling simply continues on the fixed fallback schedule.
+
+The 24-hour **expiry is a distinct terminal state**, never silently a timeout:
+`job.expired` is `True` when the batch hit the cutoff, so you can tell "the
+queue was slow" from "the batch failed".
+
+Tune the cadence if you need to; the defaults are sane:
+
+```python
+with bw.batch("gpt-5.6-sol", deadline="6h",
+              on_deadline=lambda: client.chat.completions.create(...),
+              poll_base=30, poll_floor=5, poll_ceiling=900) as job:
+    job.submit(lambda: client.batches.create(...))
+result = job.result()
+```
+
+Driving an async or worker loop yourself instead of blocking a thread? Step the
+same state machine one poll at a time:
+
+```python
+state = job.poll_once()          # PollState.RUNNING / DONE / EXPIRED / FAILED
+if state is PollState.RUNNING:
+    await asyncio.sleep(job.next_interval)   # backoff + jitter, already applied
+```
+
+### Partial completion — landed, failed, expired
+
+A batch of 20,000 requests is not binary: some land, some fail per-request, and
+some never return before the 24-hour expiry. `job.split()` separates the three,
+mapped back to your own objects **by `custom_id`** (never by index — provider
+ordering is not guaranteed):
+
+```python
+result = job.split(results=downloaded_lines, custom_ids=every_submitted_id)
+result.landed        # count that came back clean
+result.failed        # count that failed per-request
+result.expired       # count still outstanding at the 24h cutoff
+result.complete      # True only if EVERYTHING landed — never a silent success
+result.result_for("my-request-42")     # your object for one id, mapped correctly
+
+# retry only what failed — idempotent, so a second call submits nothing new
+child = job.retry_failed(lambda failed_ids: client.batches.create(...))
+```
+
+An expired job is reported to batchwatch as `status="expired"`, which is
+recorded but kept out of the percentiles (only `completed` rows count) — so a
+slow queue neither pollutes p90 nor loses the "the queue was slow" signal. That
+measurement rule lives with the ingest contract on the server, under
+`/v1/calls/complete` → "Partial completion", not only here in the client.
 
 ## It fails open, always
 
@@ -131,6 +220,15 @@ in CI.
   - `t.done(output_tokens=None, status="completed", ttfb_ms=None)`
   - `t.failed()`
   - `t.started(input_tokens=...)` when the count is only known after submission
+- `batch(model, deadline=None, on_deadline=None, provider="openai", **kw) -> BatchJob` — the deadline-guarded, self-polling job (context manager)
+  - `job.submit(create)` — run the caller's batch-create callable, remember the handle
+  - `job.result()` — block, polling with backoff + jitter, or fall back to `on_deadline()` at the deadline
+  - `job.poll_once() -> PollState` — one non-blocking step for an async/worker loop; `job.next_interval` is the seconds to sleep before the next
+  - `job.fell_back` — `True` once the guard has fired; `job.expired` — `True` if the batch hit the 24h expiry; `job.poll_count` — polls made
+  - `job.split(results=None, custom_ids=None) -> BatchResult` — split landed / failed / expired, mapped by `custom_id`
+  - `job.retry_failed(resubmit, result=None) -> BatchJob | None` — resubmit only the failed subset, idempotently
+  - poll cadence: `poll_base` / `poll_floor` / `poll_ceiling` / `poll_backoff` / `poll_jitter` / `use_p50_cadence`
+  - override the provider shape with `poll=` / `cancel=` / `result_of=` / `succeeded=` / `expired=`
 - `flush(timeout=5.0) -> bool` — wait for outstanding submissions before exit
 - `flush_spool(timeout=None) -> int` — send what is on disk, returns accepted
 
@@ -138,9 +236,11 @@ in CI.
 
     python -m pytest -q
 
-25 tests, no network beyond loopback. They start real HTTP servers on
+91 tests, no network beyond loopback. They start real HTTP servers on
 ephemeral ports rather than monkeypatching `urllib`: the thing under test is
-network behaviour, so the network should be in the test.
+network behaviour, so the network should be in the test. The poll-loop tests
+use an injected clock, sleep and rng, so the backoff schedule is pinned exactly
+with no real sleeps.
 
 ## Licence
 

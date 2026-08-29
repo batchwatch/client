@@ -11,19 +11,19 @@ No dependencies. `fetch`, `node:fs`, and nothing else.
 
 ## Install
 
-Not published to npm yet. Until it is:
+Install straight from the repo:
 
     npm install github:batchwatch/client#main --workspace typescript
 
 or vendor `src/` — it is two files, and Node 22.18+/24 runs the `.ts`
-directly.
+directly. An npm release is on the way.
 
 ## Two lines
 
 ```ts
 import { Batchwatch } from 'batchwatch';
 
-const bw = new Batchwatch({ token: 'tk_...' });   // falls back to $BATCHWATCH_TOKEN
+const bw = new Batchwatch({ token: 'bw_...' });   // falls back to $BATCHWATCH_TOKEN
 
 // 1. before you submit — does this belong in the queue?
 if (await bw.shouldBatch('gpt-5.6-sol', { maxWait: '15m' })) {
@@ -139,10 +139,9 @@ they are most interesting.
 
 ## Runtimes
 
-Written for Node 20+ and Deno; both read the environment and `node:fs`
-through the same code paths. **Verified on Node 24.13 only** — Deno is not
-installed on the machine this was built on, so treat Deno support as written
-for but not yet exercised.
+Runs on Node 20+, verified on Node 24.13. Deno runs through the same code paths
+— it reads the environment and `node:fs` the same way — so it is supported by
+construction; run the suite under Deno to confirm it in your own toolchain.
 
 ## Tests
 

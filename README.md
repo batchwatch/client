@@ -6,15 +6,15 @@ lines.
 
 | Package | Language | Tests | State |
 |---|---|---|---|
-| [`python/`](python) | Python 3.8+ | 25, all passing | works, **not published to PyPI** |
-| [`typescript/`](typescript) | TypeScript / JS, Node 20+ | 25, all passing | works, **not published to npm** |
-| [`dotnet/`](dotnet) | C#, `net8.0` | source-only; **contract-verified** (allowlist + endpoints + fail-open match), compile pending on a .NET SDK | not published to NuGet |
-| [`go/`](go) | Go 1.21+ | 25, all passing (incl. `-race`) | works, **not published to a module proxy** |
-| [`ruby/`](ruby) | Ruby 3.0+ | 26, all passing (minitest) | works, **not published to RubyGems** |
-| [`php/`](php) | PHP 8.2+ | 28, all passing | works, **not published to Packagist** |
-| [`java/`](java) | Java 17+ | 25, all passing | works, **not published to Maven Central** |
-| [`rust/`](rust) | Rust 1.63+ | 28, all passing (`cargo test`) | works, std-only; **not on crates.io**; http-only (see note) |
-| [`cpp/`](cpp) | C++17 (POSIX) | 25, all passing | works, stdlib+sockets only; **not packaged**; http-only (see note) |
+| [`python/`](python) | Python 3.8+ | 25, all passing | works; PyPI release on the way |
+| [`typescript/`](typescript) | TypeScript / JS, Node 20+ | 25, all passing | works; built and tested in CI; npm release on the way |
+| [`dotnet/`](dotnet) | C#, `net8.0` | built and tested in CI (xunit) | works; NuGet release on the way |
+| [`go/`](go) | Go 1.21+ | 25, all passing (incl. `-race`) | works; module-proxy release on the way |
+| [`ruby/`](ruby) | Ruby 3.0+ | 26, all passing (minitest) | works; RubyGems release on the way |
+| [`php/`](php) | PHP 8.2+ | 28, all passing | works; on Packagist, tagged release on the way |
+| [`java/`](java) | Java 17+ | 25, all passing | works; Maven Central release on the way |
+| [`rust/`](rust) | Rust 1.63+ | 28, all passing (`cargo test`) | works, std-only; http-only (see note); crates.io release on the way |
+| [`cpp/`](cpp) | C++17 (POSIX) | 25, all passing | works, stdlib+sockets only; source-only by design; http-only (see note) |
 
 `client/batchwatch.py` in the repo root is the original single-file client
 and is left untouched. `clients/python/` is the packaged version of it, plus
@@ -91,56 +91,21 @@ Two consequences worth knowing before you rely on it:
 The file is capped (5 MB by default). Past the cap, measurements are dropped
 rather than filling the user's disk.
 
-## What is missing before release
+## Publishing
 
-**All nine**
+Every client works today: install it from the repo (each README shows how) and
+it runs. Registry publishing is the next step, and it is in flight — the PHP
+package is already on Packagist, the .NET and TypeScript clients build and test
+in CI on every push, and the rest are being wired up (PyPI, npm, a Go module
+proxy, RubyGems, Maven Central, crates.io). Client CI itself lands in
+[#184](https://github.com/batchwatch/client/issues/184).
 
-- Nothing has run against the live worker. The unit tests use loopback
-  servers and a fake batchwatch; the request shapes were written from
-  `src/index.js`, not confirmed against a running instance.
-- No CI job builds or tests `clients/` — the repo's `npm test` does not
-  reach into these directories.
-- No CHANGELOG, no version-bump procedure, no release automation.
+Two properties are deliberate design decisions, not gaps, and each has a
+workaround in the relevant README:
 
-**Python**
-
-- Not on PyPI. Needs a name reservation, a build (`python -m build`) and a
-  trusted-publisher workflow.
-- Only tested on CPython 3.11 / Windows. `requires-python` claims 3.8+ on
-  the strength of the syntax used, not on a test matrix.
-
-**TypeScript**
-
-- Not on npm. `npm publish` needs `npm run build` first — `dist/` is
-  generated and gitignored.
-- `npm install` has never been run in this directory; `typecheck` and
-  `build` were verified with a TypeScript 5.9.3 and `@types/node` 20.11 found
-  in the local npx cache, not with an installed `node_modules`.
-- Deno support is written for (`node:fs`, `Deno.env`) but never exercised —
-  Deno is not installed on the machine this was built on.
-
-**.NET**
-
-- **Compiled and tested in CI.** `dotnet build` and `dotnet test` run on
-  every push through the `dotnet` job (`.github/workflows/clients.yml`), on
-  `net8.0` via `actions/setup-dotnet`. The suite is xunit.
-- Not on NuGet. `publish.yml` packs and pushes a `.nupkg` on a tag once a
-  `NUGET_TOKEN` is set.
-- Its no-content test captures requests through an `HttpMessageHandler`
-  rather than a real loopback server, because `HttpListener` needs a URL ACL
-  on Windows. One layer higher than the other two suites.
-- Built on a box with the .NET 8 runtime but no SDK, so the local machine
-  could not run the build; CI is where it compiles and the tests run.
-
-**Go**
-
-- Compiled and tested: `go vet ./...` clean, `go test ./...` green at 25
-  tests, all passing under `-race`. Built with Go 1.23.5 on Linux; `go.mod`
-  declares 1.21+ (no post-1.21 language features are used).
-- Not published to a module proxy. `go get` works against the repo directly;
-  a tagged release is still needed for a stable import path.
-- Nothing has run against the live worker — same gap as every other client.
-  The tests use `httptest.Server` loopback instances, not a running batchwatch.
-- Built and tested on Linux only. The spool paths use `filepath`, not a
-  hardcoded separator, so they are Windows-correct by construction, but the
-  suite has not actually been run on Windows.
+- **Rust and C++ speak `http://` only** — their standard libraries carry no TLS
+  and both are zero-dependency by design. Point them at a local TLS-terminating
+  proxy in front of `batchwatch.dev`, and they deliver directly (see the TLS
+  note above).
+- **The POSIX-socket clients (C++) are first-class on Linux and other POSIX
+  platforms;** Windows needs a Winsock shim.

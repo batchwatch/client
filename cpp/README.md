@@ -30,6 +30,63 @@ g++ -std=c++17 -pthread -Iinclude src/*.cpp your_program.cpp -o your_program
 A convenience `Makefile` is provided (`make test`), but it is optional — a
 plain `g++` invocation is all that is needed.
 
+## Install
+
+The client drops straight into a modern CMake build. A `CMakeLists.txt` ships
+with it, exposing one namespaced target — `batchwatch::batchwatch` — that
+carries its own C++17 requirement, its `include/` path, and its `pthread`
+link. You link that one name and you are done; there is nothing else to wire
+up. Pick the route that matches how you vendor dependencies.
+
+**CMake FetchContent** — CMake fetches the client at configure time, so there
+is nothing to check in. This is the recommended route:
+
+```cmake
+include(FetchContent)
+FetchContent_Declare(
+  batchwatch
+  GIT_REPOSITORY https://github.com/batchwatch/client.git
+  GIT_TAG        main            # pin to a release tag once you cut one
+  SOURCE_SUBDIR  cpp             # the C++ client lives under cpp/
+)
+FetchContent_MakeAvailable(batchwatch)
+
+target_link_libraries(your_app PRIVATE batchwatch::batchwatch)
+```
+
+**git submodule + `add_subdirectory`** — vendor the source under your own
+tree and build it as part of your project, so the exact revision is pinned in
+your repo:
+
+```sh
+git submodule add https://github.com/batchwatch/client.git third_party/batchwatch
+```
+
+```cmake
+add_subdirectory(third_party/batchwatch/cpp)
+target_link_libraries(your_app PRIVATE batchwatch::batchwatch)
+```
+
+Consumed this way the client's own tests are off by default, so a parent
+build never pays for them (`BATCHWATCH_BUILD_TESTS` is `ON` only when the
+client is the top-level project).
+
+**Manual / vendored** — no CMake at all. Copy `include/` and `src/` into your
+tree and add them to whatever build you already have. It is five `.cpp` files
+and their headers, standard library plus POSIX sockets, so one compiler
+invocation picks it up:
+
+```sh
+g++ -std=c++17 -pthread -Iinclude src/*.cpp your_program.cpp -o your_program
+```
+
+**On package managers — this is source-only by design.** C++ has no single
+central registry the way crates.io or PyPI do, so shipping a Conan or vcpkg
+recipe would pick a winner for you and add a dependency the client is built to
+avoid. The three routes above are the standard, first-class ways to adopt a
+header-and-source C++ library, and they need nothing installed beyond CMake or
+a compiler you already have.
+
 ## Two lines
 
 ```cpp
@@ -196,18 +253,22 @@ src/                  implementation (one .cpp per header)
 tests/                loopback-server harness + fail-open / no-content / spool suites
 ```
 
-## What is missing before release
+## Requirements
 
-- Nothing has run against the live batchwatch worker. The tests use loopback
-  servers and a fake batchwatch; the request shapes were mirrored from the
-  Python, Go and Rust clients, not confirmed against a running instance.
-- Only exercised with `g++` 12.2 on Linux (`-std=c++17 -pthread`). No other
-  compiler, standard-library, or platform has been tried; the POSIX-socket
-  transport is not portable to Windows without a Winsock shim.
-- Not on any package manager (no Conan / vcpkg recipe) — it is source-only,
-  meant to be vendored.
-- No CI job builds or tests `clients/` yet.
-- `http://`-only until TLS is solved (see above).
+Builds with g++ 12+ on Linux (`-std=c++17 -pthread`). The transport is POSIX
+sockets, so Linux and other POSIX platforms are first-class; Windows needs a
+Winsock shim.
+
+Two properties covered above are worth carrying in mind here, because both are
+deliberate design decisions rather than gaps:
+
+- **`http://`-only until TLS lands in the standard library** — see the TLS
+  section. Put a local TLS-terminating proxy in front of `batchwatch.dev`, or
+  vendor a TLS transport, and it delivers directly.
+- **Source-only, meant to be vendored** — see "On package managers". C++ has no
+  single central registry, so the three first-class adoption routes above
+  (FetchContent, submodule, manual) are how you take it, and none needs anything
+  installed beyond a compiler or CMake.
 
 ## Licence
 

@@ -15,7 +15,7 @@ timestamps. There is no field to put text in, by construction.
 
     from batchwatch import Batchwatch
 
-    bw = Batchwatch(token="tk_...")            # token is optional
+    bw = Batchwatch(token="bw_...")            # token is optional
 
     # 1) before you submit: does this belong in the queue?
     if bw.should_batch("gpt-5.6-sol", max_wait="15m"):
@@ -30,6 +30,7 @@ timestamps. There is no field to put text in, by construction.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -58,7 +59,7 @@ class BatchwatchAuthError(RuntimeError):
     he subscribed, and did not. So we say it out loud instead.
     """
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 DEFAULT_URL = os.getenv("BATCHWATCH_URL", "https://batchwatch.dev")
 TIMEOUT_S = float(os.getenv("BATCHWATCH_TIMEOUT", "2.0"))
 
@@ -369,6 +370,95 @@ class Batchwatch:
             if not t._finished:
                 t.done()
 
+    # ------------------------------------------------------------- job (#178)
+
+    def batch(self, model, deadline=None, on_deadline=None, provider="openai",
+              **kw):
+        """A high-level batch job: deadline guard (#178) + poll loop (#179).
+
+        The epic's promise: *we take the callable, never the payload*. You give
+        us the two callables — the batch-create and the synchronous fallback —
+        and we run them, watch the deadline, poll the batch, and hand back a
+        result. We never see or construct the provider payload, exactly as with
+        ``track()``.
+
+            with bw.batch("gpt-5.6-sol", deadline="15m",
+                          on_deadline=lambda: client.chat.completions.create(...)) as job:
+                job.submit(lambda: client.batches.create(...))
+            result = job.result()
+
+        If the batch finishes before ``deadline`` you get its result. If the
+        deadline arrives first we cancel the batch (best-effort), run
+        ``on_deadline`` and return that instead — so the caller's job always
+        gets an answer, on time. Every fallback is reported down the existing
+        #101 accuracy path (``acted_verdict=False`` on a completion) so the
+        server can score the prediction; nothing new is sent.
+
+        ``result()`` owns the poll loop (#179): exponential backoff with jitter,
+        a rate-limit floor so it cannot hammer the provider, and a first cadence
+        informed by the model's measured p50 (read fail-open — an unreachable
+        batchwatch just polls on the fixed schedule). For an async / worker
+        context, ``job.poll_once()`` drives the same state machine one step at a
+        time without blocking a thread. And ``job.split(results, custom_ids)``
+        separates a partial batch into landed / failed / expired mapped by
+        ``custom_id``, with ``job.retry_failed(resubmit)`` resubmitting only the
+        failed subset, idempotently (#180).
+
+        Args:
+            model: model name, as everywhere else in the client.
+            deadline: how long to wait before falling back — "15m", "6h", a
+                bare number of seconds, or ``None`` for no guard. Same duration
+                language as ``should_batch``'s ``max_wait``.
+            on_deadline: zero-argument callable run when the deadline fires,
+                whose result becomes the job's result. Required only if a
+                deadline can actually fire.
+            provider: for the outcome measurement's provider field.
+
+        Poll-cadence keyword args (all optional, all with sane defaults):
+            ``poll_base`` / ``poll_floor`` / ``poll_ceiling`` — seconds: the
+            first interval when no p50 is known, the rate-limit floor, and the
+            backoff ceiling. ``poll_backoff`` — the multiplier each miss.
+            ``poll_jitter`` — full-jitter fraction (0..1). ``use_p50_cadence`` —
+            ``False`` to ignore the measured p50 and always start at
+            ``poll_base``. ``clock`` / ``sleep`` / ``rng`` — injectable seams for
+            deterministic tests; leave them for real time / random in production.
+
+        Duck-typed by default against the OpenAI/Anthropic batch shape; pass
+        ``poll=`` / ``cancel=`` / ``result_of=`` / ``succeeded=`` / ``expired=``
+        callables for a provider whose handle looks different. See
+        :class:`~batchwatch.job.BatchJob`.
+        """
+        from .job import BatchJob
+        return BatchJob(self, model, deadline=deadline, on_deadline=on_deadline,
+                        provider=provider, **kw)
+
+    def _record_job_outcome(self, model, provider, acted_verdict, deadline_s):
+        """Report a deadline-guard outcome down the existing #101 path.
+
+        The deadline guard is a should_batch-style prediction carried out: when
+        it falls back, the outcome is the server's ``run_sync`` case ("batching
+        would have missed"). #101 already carries exactly that — a completion
+        measurement bearing ``acted_verdict`` and ``deadline_s``, which the
+        server judges against its own measured duration and rolls into
+        ``/v1/accuracy`` (the server's verdict-accuracy rollup). So we seed the same
+        per-model advice slot ``should_batch`` writes and emit a completion
+        through the SAME ``track()`` path — no second reporter, no new route.
+
+        A completion in time carries ``acted_verdict=True`` (the batch held the
+        deadline); a fallback carries ``False``. Both sides are reported, which
+        is what keeps the accuracy number honest. Percentiles are omitted, not
+        invented as zero (rule #30): the guard did not quote a p90.
+        """
+        with self._advice_lock:
+            self._advice[model] = {
+                "acted_verdict": acted_verdict,
+                "deadline_s": deadline_s,
+                "quoted_p50_s": None,
+                "quoted_p90_s": None,
+            }
+        with self.track(model, provider=provider, mode="batch") as t:
+            t.done()
+
     # ---------------------------------------------------------------- spool
 
     def flush_spool(self, timeout=None):
@@ -577,11 +667,45 @@ def _iso(ts):
 # from the identifying fields. Timestamps are second-resolution ISO ('...Z'),
 # printable ASCII with no control characters, so the server's key contract
 # (non-empty, <=255 chars, no control chars) always holds.
+#
+# The key must be a pure function of the WHOLE record, not just a few of its
+# fields. started_at is second-resolution, so two DISTINCT measurements of the
+# same provider+model within one second would otherwise share a start key - and
+# the server refuses a reused key that carries a different body (409
+# body_differs), silently dropping the second measurement. A busy pipeline
+# finishing several same-model calls in a second is exactly the case that
+# matters, so the start key folds in a content hash of the full (scrubbed) start
+# body. Identical bodies still hash the same, so a genuine retry or a
+# die-and-reflush replay reconstructs the same key and dedups; different bodies
+# get different keys and both land.
+
+def _content_hash(body):
+    """A short, stable content hash of a record.
+
+    Hex SHA-256 (first 16 bytes) of the record's canonical JSON, serialised in
+    the same fixed field order the client sends on the wire - so the same
+    record hashes to the same value every time, on every run, and a replay
+    reconstructs it exactly. Printable ASCII, no control characters, well
+    within the server's 255-char key limit.
+    """
+    canonical = json.dumps(body).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()[:32]
+
 
 def _idem_start(body):
-    """Per-record key for ``POST /v1/calls`` (the start call)."""
+    """Per-record key for ``POST /v1/calls`` (the start call).
+
+    Keeps the readable provider/model prefix for logs, then a content hash of
+    the full (scrubbed) start body so two distinct measurements in the same
+    second do not collide. The hash is over the scrubbed body - the exact bytes
+    that go on the wire - and is only ever computed live at the start POST,
+    never reconstructed from a spool line, so the cross-client spool-replay key
+    format (``_idem_complete``) is untouched.
+    """
+    scrubbed = _scrub(body)
     return "bw-start-%s-%s-%s" % (
-        body.get("provider"), body.get("model"), body.get("started_at"))
+        scrubbed.get("provider"), scrubbed.get("model"),
+        _content_hash(scrubbed))
 
 
 def _idem_complete(group):

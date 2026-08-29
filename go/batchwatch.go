@@ -31,6 +31,8 @@ package batchwatch
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -44,7 +46,7 @@ import (
 )
 
 // Version of the client, sent in the user-agent.
-const Version = "0.2.0"
+const Version = "0.2.1"
 
 // spoolInterval is the most often we try to drain the spool ourselves.
 const spoolInterval = 60 * time.Second
@@ -676,10 +678,36 @@ func str(m map[string]any, k string) string {
 	return ""
 }
 
-// idemStart is the per-record key for POST /v1/calls (the start call).
+// contentHash is a short, stable content hash of a record. Hex SHA-256 (first
+// 16 bytes) of the record's canonical JSON. json.Marshal writes map keys in
+// sorted order, so the same record hashes to the same value every time, on
+// every run, and a replay reconstructs it exactly - and it is exactly the byte
+// sequence the client puts on the wire. Printable ASCII, no control chars, well
+// within the server's 255-char key limit.
+func contentHash(body map[string]any) string {
+	canonical, err := json.Marshal(body)
+	if err != nil {
+		// json.Marshal only fails on unserialisable values, which the allowlist
+		// never admits; fall back to a stable rendering rather than panicking.
+		canonical = []byte(str(body, "provider") + str(body, "model") + str(body, "started_at"))
+	}
+	sum := sha256.Sum256(canonical)
+	return hex.EncodeToString(sum[:16])
+}
+
+// idemStart is the per-record key for POST /v1/calls (the start call). It keeps
+// the readable provider/model prefix for logs, then a content hash of the full
+// start body. started_at is second-resolution, so two DISTINCT measurements of
+// the same provider+model within one second would otherwise share a key - and
+// the server refuses a reused key that carries a different body (409
+// body_differs), silently dropping the second measurement. Hashing the whole
+// body keeps distinct measurements apart; an identical body (a retry or a
+// die-and-reflush replay) still hashes the same and dedups, so #30 holds. This
+// key is only ever computed live at the start POST, never reconstructed from a
+// spool line, so idemComplete's cross-client spool-replay format is untouched.
 func idemStart(body map[string]any) string {
 	return "bw-start-" + str(body, "provider") + "-" + str(body, "model") +
-		"-" + str(body, "started_at")
+		"-" + contentHash(body)
 }
 
 // idemComplete is the per-request key for POST /v1/calls/complete. Derived from

@@ -13,8 +13,9 @@ stream contexts, so it runs on a bare PHP with no extra modules.
 
 ## Install
 
-Not published to Packagist yet. Until it is, either point Composer at the
-subdirectory, or `require` the bootstrap directly.
+On Packagist as `batchwatch/batchwatch`. A tagged release is on the way; until
+one is cut, either point Composer at the subdirectory, or `require` the
+bootstrap directly.
 
 **With Composer** (from a `composer.json` that references this repo):
 
@@ -217,19 +218,9 @@ writers so the `flock` guard is exercised for real.
 The runner and the fake-server harness use `pcntl`/`posix` — that is a **test**
 requirement only. The client itself uses neither.
 
-## What is not verified
+## Requirements
 
-- **No live round-trip.** The suite runs against loopback servers and a fake
-  batchwatch; the request shapes were mirrored from the verified Python and
-  Ruby clients, not confirmed against a running batchwatch worker.
-- **PHP 8.2.32 only.** `composer.json` claims `>=8.2` on the strength of the
-  syntax used, not a test matrix. Only 8.2.32 has actually been run.
-- **Not on Packagist.** No `composer validate`/publish has been performed; the
-  `composer.json` is written but publishing is unverified. The tests run
-  without `composer install` by design.
-- **The no-threads idiom is a real behavioural difference** from the other
-  clients (see above): fail-open is preserved, but submissions are
-  bounded-synchronous rather than off-thread.
+Requires PHP 8.2 or newer. Tested on 8.2.
 
 ## Licence
 

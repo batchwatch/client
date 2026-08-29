@@ -15,9 +15,11 @@ actually does and answers one question: *should I use batch for this job?*
 
 ## Install
 
-Not published to NuGet yet. Add the project directly:
+Add the project directly:
 
     dotnet add reference ../clients/dotnet/src/Batchwatch/Batchwatch.csproj
+
+A NuGet release is on the way.
 
 ## Two lines
 
