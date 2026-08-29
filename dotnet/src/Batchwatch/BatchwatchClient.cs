@@ -118,7 +118,7 @@ public sealed class AdviceOptions
 /// </para>
 /// <example>
 /// <code>
-/// var bw = new BatchwatchClient(new BatchwatchOptions { Token = "tk_..." });
+/// var bw = new BatchwatchClient(new BatchwatchOptions { Token = "bw_..." });
 ///
 /// if (await bw.ShouldBatchAsync("gpt-5.6-sol", new AdviceOptions { MaxWait = "15m" }))
 /// {

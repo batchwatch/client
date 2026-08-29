@@ -33,7 +33,7 @@ A `pom.xml` is included for a real Maven build once it is published, but you do
 import dev.batchwatch.Client;
 import dev.batchwatch.Tracking;
 
-Client bw = new Client("tk_...");  // token optional; falls back to $BATCHWATCH_TOKEN
+Client bw = new Client("bw_...");  // token optional; falls back to $BATCHWATCH_TOKEN
 
 // 1. before you submit — does this belong in the queue?
 if (bw.shouldBatch("gpt-5.6-sol", "15m")) {
@@ -89,7 +89,7 @@ keyword arguments, so a small fluent builder stands in):
 
 ```java
 Client bw = new Client(new Client.Options()
-        .token("tk_...")            // default: $BATCHWATCH_TOKEN
+        .token("bw_...")            // default: $BATCHWATCH_TOKEN
         .baseUrl("https://...")     // default: $BATCHWATCH_URL or https://batchwatch.dev
         .timeout(2.0)               // seconds per call; default: $BATCHWATCH_TIMEOUT or 2.0
         .enabled(true)              // false → every network call is a no-op

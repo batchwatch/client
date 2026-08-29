@@ -27,7 +27,7 @@ RubyGems release is on the way.
 ```ruby
 require "batchwatch"
 
-bw = Batchwatch::Client.new(token: "tk_...")  # token optional; falls back to $BATCHWATCH_TOKEN
+bw = Batchwatch::Client.new(token: "bw_...")  # token optional; falls back to $BATCHWATCH_TOKEN
 
 # 1. before you submit — does this belong in the queue?
 if bw.should_batch("gpt-5.6-sol", max_wait: "15m")

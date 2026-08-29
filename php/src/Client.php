@@ -29,7 +29,7 @@ declare(strict_types=1);
 //
 //     use Batchwatch\Client;
 //
-//     $bw = new Client(token: 'tk_...');            // token is optional
+//     $bw = new Client(token: 'bw_...');            // token is optional
 //
 //     // 1) before you submit: does this belong in the queue?
 //     if ($bw->shouldBatch('gpt-5.6-sol', maxWait: '15m')) {

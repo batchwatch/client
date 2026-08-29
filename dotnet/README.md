@@ -26,7 +26,7 @@ A NuGet release is on the way.
 ```csharp
 using Batchwatch;
 
-var bw = new BatchwatchClient(new BatchwatchOptions { Token = "tk_..." });
+var bw = new BatchwatchClient(new BatchwatchOptions { Token = "bw_..." });
 
 // 1. before you submit - does this belong in the queue?
 if (await bw.ShouldBatchAsync("gpt-5.6-sol", new AdviceOptions { MaxWait = "15m" }))

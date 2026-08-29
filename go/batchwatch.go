@@ -13,7 +13,7 @@
 // fields: provider, model, mode, endpoint, request count, token counts and
 // timestamps. There is no field to put text in, by construction.
 //
-//	bw := batchwatch.New(batchwatch.Options{Token: "tk_..."})
+//	bw := batchwatch.New(batchwatch.Options{Token: "bw_..."})
 //
 //	// 1) before you submit: does this belong in the queue?
 //	if bw.ShouldBatch(ctx, "gpt-5.6-sol", batchwatch.Advice{MaxWait: "15m"}) {

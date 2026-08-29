@@ -40,7 +40,7 @@ so it runs on the bare standard library either way.
 ```php
 use Batchwatch\Client;
 
-$bw = new Client(token: 'tk_...');  // token optional; falls back to $BATCHWATCH_TOKEN
+$bw = new Client(token: 'bw_...');  // token optional; falls back to $BATCHWATCH_TOKEN
 
 // 1. before you submit — does this belong in the queue?
 if ($bw->shouldBatch('gpt-5.6-sol', maxWait: '15m')) {

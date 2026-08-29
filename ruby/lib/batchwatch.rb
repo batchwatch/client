@@ -11,7 +11,7 @@
 #
 #     require "batchwatch"
 #
-#     bw = Batchwatch::Client.new(token: "tk_...")
+#     bw = Batchwatch::Client.new(token: "bw_...")
 #     if bw.should_batch("gpt-5.6-sol", max_wait: "15m")
 #       # ... send batch ...
 #     end

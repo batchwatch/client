@@ -26,7 +26,7 @@ import batchwatch "github.com/batchwatch/client/go"
 ## Two lines
 
 ```go
-bw := batchwatch.New(batchwatch.Options{Token: "tk_..."}) // falls back to $BATCHWATCH_TOKEN
+bw := batchwatch.New(batchwatch.Options{Token: "bw_..."}) // falls back to $BATCHWATCH_TOKEN
 ctx := context.Background()
 
 // 1. before you submit — does this belong in the queue?

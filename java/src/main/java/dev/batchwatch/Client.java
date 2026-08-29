@@ -33,7 +33,7 @@ import java.util.function.Consumer;
  * <pre>{@code
  * import dev.batchwatch.Client;
  *
- * Client bw = new Client("tk_...");            // token is optional
+ * Client bw = new Client("bw_...");            // token is optional
  *
  * // 1) before you submit: does this belong in the queue?
  * if (bw.shouldBatch("gpt-5.6-sol", "15m")) {

@@ -93,7 +93,7 @@ a compiler you already have.
 #include "batchwatch/client.hpp"
 using namespace batchwatch;
 
-auto bw = Batchwatch::create(Options().token("tk_...")); // falls back to $BATCHWATCH_TOKEN
+auto bw = Batchwatch::create(Options().token("bw_...")); // falls back to $BATCHWATCH_TOKEN
 
 // 1. before you submit — does this belong in the queue?
 if (bw->should_batch("gpt-5.6-sol", Advice().max_wait("15m"))) {
