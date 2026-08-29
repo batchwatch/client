@@ -32,7 +32,7 @@
  */
 import { MAX_BATCH, Spool } from './spool.ts';
 
-export const VERSION = '0.2.0';
+export const VERSION = '0.2.1';
 
 /* Field names that are allowed to leave the machine. Nothing else exists in
  * the body. The test/no-content.test.ts test pins the list down.

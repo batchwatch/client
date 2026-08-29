@@ -140,7 +140,7 @@ public sealed class BatchwatchClient : IDisposable
        one in the User-Agent, so a support question arrives with a version
        that was never released. Bump both, or better: make the csproj the
        only home the day someone is in this file with time to spare. */
-    public const string Version = "0.2.0";
+    public const string Version = "0.2.1";
 
     /* Field names that may leave the machine. Nothing else exists in the body.
      * NoContentTests pins the list.

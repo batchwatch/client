@@ -39,7 +39,7 @@ require "time"
 require_relative "spool"
 
 module Batchwatch
-  VERSION = "0.2.0"
+  VERSION = "0.2.1"
 
   # How often, at most, we try to drain the spool on our own.
   SPOOL_INTERVAL_S = 60.0

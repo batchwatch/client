@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::json::Value;
 
 /// The client's version, sent in the user-agent.
-pub const VERSION: &str = "0.2.0";
+pub const VERSION: &str = "0.2.1";
 
 /// How often, at most, we try to drain the spool by ourselves (seconds).
 pub const SPOOL_INTERVAL_S: f64 = 60.0;

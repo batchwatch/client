@@ -58,7 +58,7 @@ class BatchwatchAuthError(RuntimeError):
     he subscribed, and did not. So we say it out loud instead.
     """
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 DEFAULT_URL = os.getenv("BATCHWATCH_URL", "https://batchwatch.dev")
 TIMEOUT_S = float(os.getenv("BATCHWATCH_TIMEOUT", "2.0"))
 

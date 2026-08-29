@@ -21,7 +21,7 @@ final class Fields {
     private Fields() {
     }
 
-    static final String VERSION = "0.2.0";
+    static final String VERSION = "0.2.1";
 
     /** How often at most we try to drain the spool on our own (seconds). */
     static final double SPOOL_INTERVAL_S = 60.0;

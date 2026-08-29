@@ -44,7 +44,7 @@ import (
 )
 
 // Version of the client, sent in the user-agent.
-const Version = "0.2.0"
+const Version = "0.2.1"
 
 // spoolInterval is the most often we try to drain the spool ourselves.
 const spoolInterval = 60 * time.Second
