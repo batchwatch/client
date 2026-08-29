@@ -86,7 +86,7 @@ jobs:
   # NuGet and RubyGems are no longer here: they moved to OIDC trusted publishing
   # (the `dotnet` and `ruby` jobs), so they carry no token and are not gated.
   gate:
-    runs-on: [self-hosted, linux, x64]
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       pypi: ${{ steps.tokens.outputs.pypi }}
@@ -124,7 +124,7 @@ jobs:
   # In the public repo the Go client sits at `go/` (root-relative), so the
   # working-directory is `go`, not `clients/go`.
   go:
-    runs-on: [self-hosted, linux, x64]
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
       run:
@@ -150,7 +150,7 @@ jobs:
   # PyPI via token. Builds an sdist + wheel and uploads with twine. Skips
   # cleanly without PYPI_TOKEN.
   python:
-    runs-on: [self-hosted, linux, x64]
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     needs: gate
     if: needs.gate.outputs.pypi == 'true'
@@ -178,7 +178,7 @@ jobs:
   # npm via token. `dist/` is generated and gitignored, so `npm run build` must
   # run before publish. Skips cleanly without NPM_TOKEN.
   typescript:
-    runs-on: [self-hosted, linux, x64]
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     needs: gate
     if: needs.gate.outputs.npm == 'true'
@@ -204,7 +204,7 @@ jobs:
   # crates.io via token. `cargo publish` builds and verifies itself before
   # upload. Skips cleanly without CARGO_TOKEN.
   rust:
-    runs-on: [self-hosted, linux, x64]
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     needs: gate
     if: needs.gate.outputs.cargo == 'true'
@@ -224,7 +224,7 @@ jobs:
   # every tag; the push only succeeds once Andreas configures the RubyGems
   # trusted publisher for the gem (see docs/packaging-publish.md).
   ruby:
-    runs-on: [self-hosted, linux, x64]
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     needs: gate
     permissions:
@@ -253,7 +253,7 @@ jobs:
   # tag; the push only succeeds once the nuget.org trusted-publishing policy for
   # account `batchwatch` is confirmed (see docs/packaging-publish.md).
   dotnet:
-    runs-on: [self-hosted, linux, x64]
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     needs: gate
     permissions:
@@ -293,7 +293,7 @@ jobs:
   # repo the Java client sits at `java/` (root-relative), so the
   # working-directory is `java`, not `clients/java`.
   java:
-    runs-on: [self-hosted, linux, x64]
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     needs: gate
     if: needs.gate.outputs.central == 'true'
