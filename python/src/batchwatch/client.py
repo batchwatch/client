@@ -30,6 +30,7 @@ timestamps. There is no field to put text in, by construction.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -577,11 +578,45 @@ def _iso(ts):
 # from the identifying fields. Timestamps are second-resolution ISO ('...Z'),
 # printable ASCII with no control characters, so the server's key contract
 # (non-empty, <=255 chars, no control chars) always holds.
+#
+# The key must be a pure function of the WHOLE record, not just a few of its
+# fields. started_at is second-resolution, so two DISTINCT measurements of the
+# same provider+model within one second would otherwise share a start key - and
+# the server refuses a reused key that carries a different body (409
+# body_differs), silently dropping the second measurement. A busy pipeline
+# finishing several same-model calls in a second is exactly the case that
+# matters, so the start key folds in a content hash of the full (scrubbed) start
+# body. Identical bodies still hash the same, so a genuine retry or a
+# die-and-reflush replay reconstructs the same key and dedups; different bodies
+# get different keys and both land.
+
+def _content_hash(body):
+    """A short, stable content hash of a record.
+
+    Hex SHA-256 (first 16 bytes) of the record's canonical JSON, serialised in
+    the same fixed field order the client sends on the wire - so the same
+    record hashes to the same value every time, on every run, and a replay
+    reconstructs it exactly. Printable ASCII, no control characters, well
+    within the server's 255-char key limit.
+    """
+    canonical = json.dumps(body).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()[:32]
+
 
 def _idem_start(body):
-    """Per-record key for ``POST /v1/calls`` (the start call)."""
+    """Per-record key for ``POST /v1/calls`` (the start call).
+
+    Keeps the readable provider/model prefix for logs, then a content hash of
+    the full (scrubbed) start body so two distinct measurements in the same
+    second do not collide. The hash is over the scrubbed body - the exact bytes
+    that go on the wire - and is only ever computed live at the start POST,
+    never reconstructed from a spool line, so the cross-client spool-replay key
+    format (``_idem_complete``) is untouched.
+    """
+    scrubbed = _scrub(body)
     return "bw-start-%s-%s-%s" % (
-        body.get("provider"), body.get("model"), body.get("started_at"))
+        scrubbed.get("provider"), scrubbed.get("model"),
+        _content_hash(scrubbed))
 
 
 def _idem_complete(group):
