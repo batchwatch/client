@@ -83,6 +83,7 @@ jobs:
       cargo: ${{ steps.tokens.outputs.cargo }}
       rubygems: ${{ steps.tokens.outputs.rubygems }}
       nuget: ${{ steps.tokens.outputs.nuget }}
+      central: ${{ steps.tokens.outputs.central }}
     steps:
       - id: tokens
         env:
@@ -91,6 +92,7 @@ jobs:
           CARGO_TOKEN: ${{ secrets.CARGO_TOKEN }}
           RUBYGEMS_TOKEN: ${{ secrets.RUBYGEMS_TOKEN }}
           NUGET_TOKEN: ${{ secrets.NUGET_TOKEN }}
+          CENTRAL_TOKEN: ${{ secrets.CENTRAL_TOKEN }}
         run: |
           {
             echo "pypi=${PYPI_TOKEN:+true}"
@@ -98,9 +100,10 @@ jobs:
             echo "cargo=${CARGO_TOKEN:+true}"
             echo "rubygems=${RUBYGEMS_TOKEN:+true}"
             echo "nuget=${NUGET_TOKEN:+true}"
+            echo "central=${CENTRAL_TOKEN:+true}"
           } >> "$GITHUB_OUTPUT"
           echo "Registries with a token on this deployment:"
-          echo "  pypi=${PYPI_TOKEN:+yes} npm=${NPM_TOKEN:+yes}"                "cargo=${CARGO_TOKEN:+yes} rubygems=${RUBYGEMS_TOKEN:+yes}"                "nuget=${NUGET_TOKEN:+yes}"
+          echo "  pypi=${PYPI_TOKEN:+yes} npm=${NPM_TOKEN:+yes}"                "cargo=${CARGO_TOKEN:+yes} rubygems=${RUBYGEMS_TOKEN:+yes}"                "nuget=${NUGET_TOKEN:+yes} central=${CENTRAL_TOKEN:+yes}"
 
   # ------------------------------------------------------------------- go
   # Go udgives PAA TAGGET alene. At skubbe en semver-tag ER udgivelsen: den
@@ -252,6 +255,59 @@ jobs:
           --source https://api.nuget.org/v3/index.json
           --skip-duplicate
 
+  # ----------------------------------------------------------------- java
+  # Maven Central via the Sonatype Central Portal. Bygger jar + -sources +
+  # -javadoc, signerer alt med GPG og uploader bundlet med
+  # central-publishing-maven-plugin (release-profilen i java/pom.xml).
+  # Springer rent over uden CENTRAL_TOKEN.
+  #
+  # Kraever paa Central-siden EN GANG: namespacet `dev.batchwatch` skal vaere
+  # verificeret paa operatorens Central-konto (koordinaten er dev.batchwatch,
+  # ikke io.github.*). Er den ikke det, afvises bundlet ved upload.
+  java:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: gate
+    if: needs.gate.outputs.central == 'true'
+    defaults:
+      run:
+        working-directory: java
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+      - name: Importer GPG-signeringsnoeglen
+        env:
+          MAVEN_GPG_KEY: ${{ secrets.MAVEN_GPG_KEY }}
+        run: echo "$MAVEN_GPG_KEY" | gpg --batch --import
+      - name: Skriv Maven settings.xml med Central-server
+        env:
+          CENTRAL_USERNAME: ${{ secrets.CENTRAL_USERNAME }}
+          CENTRAL_TOKEN: ${{ secrets.CENTRAL_TOKEN }}
+        run: |
+          mkdir -p ~/.m2
+          cat > ~/.m2/settings.xml <<'EOF'
+          <settings>
+            <servers>
+              <server>
+                <id>central</id>
+                <username>${env.CENTRAL_USERNAME}</username>
+                <password>${env.CENTRAL_TOKEN}</password>
+              </server>
+            </servers>
+          </settings>
+          EOF
+      - name: Byg, signer og udgiv til Maven Central
+        env:
+          CENTRAL_USERNAME: ${{ secrets.CENTRAL_USERNAME }}
+          CENTRAL_TOKEN: ${{ secrets.CENTRAL_TOKEN }}
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
+        run: >
+          mvn -f pom.xml -Prelease -DskipTests -B deploy
+          -Dgpg.passphrase="$MAVEN_GPG_PASSPHRASE"
+
   # ----------------------------------------------------------------- php
   # Packagist TRAEKKER selv fra repoet naar en tag skubbes - det er en webhook
   # paa GitHub-siden, ikke en push herfra. Der er derfor INTET php-udgiv-job:
@@ -259,10 +315,8 @@ jobs:
   # er registreret dér og GitHub-webhooken er sat op. Se docs/packaging-publish.md.
 
   # ------------------------------------------------------------- skipped --
-  # skipped: java  — Maven Central kraever GPG-signering + en Sonatype/Central
-  #   namespace-verifikation (koordinaten er dev.batchwatch, ikke io.github.*),
-  #   der ikke passer i et enkelt token-baseret tag-job. Udgives manuelt naar
-  #   namespace + noegler er paa plads. Se docs/packaging-publish.md.
+  # java er nu et rigtigt udgiv-job ovenfor (Maven Central via Central Portal,
+  # GPG-signeret, bag CENTRAL_TOKEN). #163.
   # skipped: cpp   — C++ har intet standard-pakkeregister at udgive til (ingen
   #   crates.io/PyPI-aekvivalent; vcpkg/Conan er kurateret og kildebaseret).
   #   Distribueres som kildekode fra repoet. Intet at automatisere.

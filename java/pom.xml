@@ -9,6 +9,12 @@
 
   No dependencies - neither for runtime nor test. HTTP is java.net.http, JSON is
   a small hand-rolled writer/reader, and the test runner is our own.
+
+  PUBLISHING (#163). A plain `mvn verify` builds jar + -sources + -javadoc on the
+  bare JDK with NO signing key required. Signing and the Central Portal upload
+  live behind the `release` profile (`mvn -Prelease deploy`), which the
+  `java` job in .github/workflows/publish.yml activates on a tag. GPG signing and
+  the central-publishing-maven-plugin are therefore inert for a normal build.
 -->
 <project xmlns="http://maven.apache.org/POM/4.0.0"
          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
@@ -28,12 +34,30 @@
         <license>
             <name>MIT License</name>
             <url>https://opensource.org/licenses/MIT</url>
+            <distribution>repo</distribution>
         </license>
     </licenses>
+
+    <developers>
+        <developer>
+            <id>batchwatch</id>
+            <name>batchwatch</name>
+            <organization>batchwatch</organization>
+            <organizationUrl>https://batchwatch.dev</organizationUrl>
+        </developer>
+    </developers>
+
+    <scm>
+        <connection>scm:git:https://github.com/batchwatch/client.git</connection>
+        <developerConnection>scm:git:git@github.com:batchwatch/client.git</developerConnection>
+        <url>https://github.com/batchwatch/client</url>
+    </scm>
 
     <properties>
         <maven.compiler.release>17</maven.compiler.release>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <!-- Overridden by the release job with -Dgpg.passphrase=...; kept out of the POM. -->
+        <gpg.keyname></gpg.keyname>
     </properties>
 
     <!-- No <dependencies>: the client runs on the bare JDK. -->
@@ -41,5 +65,106 @@
     <build>
         <sourceDirectory>src/main/java</sourceDirectory>
         <testSourceDirectory>src/test/java</testSourceDirectory>
+        <plugins>
+            <!-- Pin the compiler plugin: the Maven-default (3.1) predates the
+                 `maven.compiler.release` property and falls back to source/target 5,
+                 which no JDK 17 accepts. -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <version>3.13.0</version>
+            </plugin>
+
+            <!-- Central requires a -sources.jar in every published bundle. -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-source-plugin</artifactId>
+                <version>3.3.1</version>
+                <executions>
+                    <execution>
+                        <id>attach-sources</id>
+                        <goals>
+                            <goal>jar-no-fork</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
+
+            <!-- Central requires a -javadoc.jar in every published bundle. -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-javadoc-plugin</artifactId>
+                <version>3.7.0</version>
+                <executions>
+                    <execution>
+                        <id>attach-javadocs</id>
+                        <goals>
+                            <goal>jar</goal>
+                        </goals>
+                    </execution>
+                </executions>
+                <configuration>
+                    <!-- The hand-rolled client has sparse Javadoc; don't fail the
+                         build on missing @param/@return etc. under JDK's doclint. -->
+                    <doclint>none</doclint>
+                    <quiet>true</quiet>
+                </configuration>
+            </plugin>
+        </plugins>
     </build>
+
+    <profiles>
+        <!-- release: signs every artifact and uploads the bundle to the Central
+             Portal. Activated only by `mvn -Prelease deploy` (the publish workflow),
+             so a plain `mvn verify` needs no GPG key and never contacts Central. -->
+        <profile>
+            <id>release</id>
+            <build>
+                <plugins>
+                    <!-- Sign the jar, -sources, -javadoc and the POM. Central rejects
+                         any unsigned artifact. Loopback pinentry lets the passphrase
+                         arrive on the command line (-Dgpg.passphrase=...) in CI, where
+                         there is no interactive agent. -->
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-gpg-plugin</artifactId>
+                        <version>3.2.4</version>
+                        <executions>
+                            <execution>
+                                <id>sign-artifacts</id>
+                                <phase>verify</phase>
+                                <goals>
+                                    <goal>sign</goal>
+                                </goals>
+                                <configuration>
+                                    <gpgArguments>
+                                        <arg>--pinentry-mode</arg>
+                                        <arg>loopback</arg>
+                                    </gpgArguments>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+
+                    <!-- Sonatype Central Portal publisher. Reads the `central` server
+                         creds (username=CENTRAL_USERNAME, password=CENTRAL_TOKEN) from
+                         the settings.xml the CI job writes. autoPublish=true releases
+                         the deployment automatically once Central's validation passes;
+                         set it false to leave the deployment for manual release in the
+                         Central Portal UI. -->
+                    <plugin>
+                        <groupId>org.sonatype.central</groupId>
+                        <artifactId>central-publishing-maven-plugin</artifactId>
+                        <version>0.5.0</version>
+                        <extensions>true</extensions>
+                        <configuration>
+                            <publishingServerId>central</publishingServerId>
+                            <autoPublish>true</autoPublish>
+                            <waitUntil>published</waitUntil>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
 </project>
