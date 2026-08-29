@@ -144,6 +144,35 @@ func TestKeyIsDeterministicAndServerSafe(t *testing.T) {
 	}
 }
 
+func TestDistinctSameSecondMeasurementsGetDifferentStartKeys(t *testing.T) {
+	// Regression for the live 409 body_differs collision: started_at is
+	// second-resolution, so two DISTINCT same-second measurements of the same
+	// provider+model must NOT share a start key, or the server refuses the
+	// second write and it is lost. Same key + different body is exactly what the
+	// server rejects.
+	rec := func(inputTokens int) map[string]any {
+		return map[string]any{
+			"provider": "openai", "model": "gpt-5.6-sol", "mode": "batch",
+			"started_at": "2026-08-25T10:00:00Z", "input_tokens": inputTokens,
+		}
+	}
+
+	ka := idemStart(rec(100))
+	kb := idemStart(rec(999))
+	if !strings.HasPrefix(ka, "bw-start-") || !strings.HasPrefix(kb, "bw-start-") {
+		t.Fatalf("keys lost the readable prefix: %q / %q", ka, kb)
+	}
+	if ka == kb {
+		t.Fatalf("two distinct same-second measurements shared a start key (%q) - "+
+			"the server would 409 the second and drop it", ka)
+	}
+
+	// An identical body still hashes to the same key (retry / replay dedup).
+	if idemStart(rec(100)) != ka {
+		t.Fatal("an identical body produced a different key - dedup would break")
+	}
+}
+
 func clone(m map[string]any) map[string]any {
 	out := make(map[string]any, len(m))
 	for k, v := range m {
