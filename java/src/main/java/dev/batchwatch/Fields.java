@@ -166,16 +166,55 @@ final class Fields {
     //
     // The scheme follows backfill.py's send(): a readable, named string built
     // from the identifying fields; printable ASCII with no control characters.
+    //
+    // The key must be a pure function of the WHOLE record, not just a few of its
+    // fields. started_at is second-resolution, so two DISTINCT measurements of
+    // the same provider+model within one second would otherwise share a key -
+    // and the server refuses a reused key that carries a different body (409
+    // body_differs), silently dropping the second measurement. A busy pipeline
+    // that finishes several same-model calls in a second is exactly the case
+    // that matters, so the start key folds in a content hash of the full
+    // (sanitized) start body. Identical bodies still hash the same, so a genuine
+    // retry or a die-and-reflush replay reconstructs the same key and dedups;
+    // different bodies get different keys and both land.
 
     private static String field(Map<String, Object> body, String key) {
         Object v = (body == null) ? null : body.get(key);
         return (v == null) ? "" : String.valueOf(v);
     }
 
-    /** Per-record key for {@code POST /v1/calls} (the start call). */
+    /**
+     * A short, stable content hash of a record. Hex SHA-256 (first 16 bytes) of
+     * the record's canonical JSON, which the client already serialises in a
+     * fixed field order - so the same record hashes to the same value every
+     * time, on every run, and a replay reconstructs it exactly. Printable ASCII,
+     * no control characters, well within the server's 255-char key limit.
+     */
+    private static String contentHash(Map<String, Object> body) {
+        try {
+            byte[] digest = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(Json.write(body).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            StringBuilder hex = new StringBuilder(32);
+            for (int i = 0; i < 16; i++) {
+                hex.append(Character.forDigit((digest[i] >> 4) & 0xF, 16));
+                hex.append(Character.forDigit(digest[i] & 0xF, 16));
+            }
+            return hex.toString();
+        } catch (java.security.NoSuchAlgorithmException e) {
+            // SHA-256 is mandated on every JVM, so this is unreachable; fall back
+            // to a non-cryptographic content hash rather than throwing.
+            return Integer.toHexString(Json.write(body).hashCode());
+        }
+    }
+
+    /**
+     * Per-record key for {@code POST /v1/calls} (the start call). Keeps the
+     * readable provider/model prefix for logs, then a content hash so two
+     * distinct measurements in the same second do not collide.
+     */
     static String idemStart(Map<String, Object> body) {
         return "bw-start-" + field(body, "provider") + "-" + field(body, "model")
-                + "-" + field(body, "started_at");
+                + "-" + contentHash(body);
     }
 
     /**

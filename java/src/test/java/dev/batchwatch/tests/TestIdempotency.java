@@ -56,6 +56,34 @@ public final class TestIdempotency {
             }
         });
 
+        h.test("two distinct measurements in one second get DIFFERENT start keys", t -> {
+            // Regression for the live 409 body_differs collision: started_at is
+            // second-resolution, so two DISTINCT same-second measurements of the
+            // same provider+model must NOT share a start key, or the server
+            // refuses the second write and it is lost. Same key + different body
+            // is exactly what the server rejects.
+            try (FakeServer s = new FakeServer()) {
+                Client bw = new Client(new Client.Options().baseUrl(s.url).timeout(2.0));
+                // Two tracks that differ only in input_tokens, back to back, so
+                // they land in the same wall-clock second.
+                bw.track("gpt-5.6-sol", 100).done(10);
+                bw.track("gpt-5.6-sol", 999).done(20);
+                bw.flush();
+
+                List<Call> start = s.callsTo("/v1/calls", "POST");
+                t.assertTrue(start.size() >= 2, "expected two start calls, got " + start.size());
+                String k0 = key(start.get(0));
+                String k1 = key(start.get(1));
+                t.assertNotNull(k0, "first start key missing");
+                t.assertNotNull(k1, "second start key missing");
+                t.assertTrue(k0.startsWith("bw-start-") && k1.startsWith("bw-start-"),
+                        "keys lost the readable prefix: " + k0 + " / " + k1);
+                t.assertTrue(!k0.equals(k1),
+                        "two distinct same-second measurements shared a start key ("
+                                + k0 + ") - the server would 409 the second and drop it");
+            }
+        });
+
         h.test("the complete fallback carries a key", t -> {
             try (FakeServer s = new FakeServer()) {
                 // No "id" in the /v1/calls response -> the client falls back to complete.
