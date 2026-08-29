@@ -100,6 +100,17 @@ std::string iso(double ts) {
 }
 
 // -------------------------------------------------------------- idempotency (#30)
+//
+// The key must be a pure function of the WHOLE record, not just a few of its
+// fields. started_at is second-resolution, so two DISTINCT measurements of the
+// same provider+model within one second would otherwise share a start key - and
+// the server refuses a reused key that carries a different body (409
+// body_differs), silently dropping the second measurement. A busy pipeline
+// finishing several same-model calls in a second is exactly the case that
+// matters, so the start key folds in a content hash of the full (stripped)
+// start body. Identical bodies still hash the same, so a genuine retry or a
+// die-and-reflush replay reconstructs the same key and dedups; different bodies
+// get different keys and both land.
 
 namespace {
 // Read a string field from a record, or "" if it is missing / not a string.
@@ -111,11 +122,34 @@ std::string idem_field(const json::Pairs& body, const std::string& key) {
     }
     return std::string();
 }
+
+// A short, stable content hash of a record. FNV-1a over the record's canonical
+// JSON, which the client writes in a fixed field order - so the same record
+// hashes to the same 16-hex-digit value every time, on every run, and a replay
+// reconstructs it exactly. No crypto lib (the client carries zero external
+// dependencies by rule); FNV-1a is more than enough to keep two distinct
+// same-second bodies apart. Printable ASCII, no control chars, well within the
+// server's 255-char key limit.
+std::string content_hash(const json::Pairs& body) {
+    // Copy the pairs into a Value object so json::write gives us the exact bytes
+    // the client would send, in the exact field order.
+    std::string canonical = json::write(json::Value::object(body));
+    std::uint64_t h = 1469598103934665603ULL;  // FNV offset basis
+    for (unsigned char c : canonical) {
+        h ^= c;
+        h *= 1099511628211ULL;  // FNV prime
+    }
+    char buf[17];
+    std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(h));
+    return std::string(buf);
+}
 }  // namespace
 
 std::string idem_start(const json::Pairs& body) {
+    // Readable provider/model prefix for logs, then a content hash so two
+    // distinct measurements in the same second do not collide.
     return "bw-start-" + idem_field(body, "provider") + "-" +
-           idem_field(body, "model") + "-" + idem_field(body, "started_at");
+           idem_field(body, "model") + "-" + content_hash(body);
 }
 
 std::string idem_complete(const std::vector<json::Pairs>& group) {

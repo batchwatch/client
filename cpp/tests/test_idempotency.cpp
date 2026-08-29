@@ -103,6 +103,40 @@ BW_TEST(replay_from_spool_carries_same_key) {
     BW_ASSERT(key2 == key1, "#30 not fixed: the replay used a different key");
 }
 
+BW_TEST(distinct_same_second_measurements_get_different_start_keys) {
+    // Regression for the live 409 body_differs collision: started_at is
+    // second-resolution, so two DISTINCT same-second measurements of the same
+    // provider+model must NOT share a start key, or the server refuses the
+    // second write and it is lost. Same key + different body is exactly what the
+    // server rejects.
+    auto rec = [](const char* provider, const char* model, const char* started_at,
+                  std::int64_t input_tokens) {
+        json::Pairs p;
+        p.emplace_back("provider", Value::str(provider));
+        p.emplace_back("model", Value::str(model));
+        p.emplace_back("mode", Value::str("batch"));
+        p.emplace_back("started_at", Value::str(started_at));
+        p.emplace_back("input_tokens", Value::integer(input_tokens));
+        return p;
+    };
+
+    json::Pairs a = rec("openai", "gpt-5.6-sol", "2026-08-25T10:00:00Z", 100);
+    json::Pairs b = rec("openai", "gpt-5.6-sol", "2026-08-25T10:00:00Z", 999);
+    std::string ka = fields::idem_start(a);
+    std::string kb = fields::idem_start(b);
+
+    BW_ASSERT(starts_with(ka, "bw-start-") && starts_with(kb, "bw-start-"),
+              "keys lost the readable prefix");
+    BW_ASSERT(ka != kb,
+              "two distinct same-second measurements shared a start key (" + ka +
+                  ") - the server would 409 the second and drop it");
+
+    // An identical body still hashes to the same key (retry / replay dedup).
+    json::Pairs a2 = rec("openai", "gpt-5.6-sol", "2026-08-25T10:00:00Z", 100);
+    BW_ASSERT(fields::idem_start(a2) == ka,
+              "an identical body produced a different key - dedup would break");
+}
+
 BW_TEST(key_is_deterministic_and_server_safe) {
     json::Pairs rec;
     rec.emplace_back("provider", Value::str("openai"));
