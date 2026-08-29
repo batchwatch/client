@@ -6,6 +6,7 @@ rust-version = "1.63"
 description = "Fail-open batchwatch client. Standard library only, no dependencies."
 license = "MIT"
 authors = ["Andreas Graae"]
+homepage = "https://batchwatch.dev"
 repository = "https://github.com/batchwatch/client"
 readme = "README.md"
 keywords = ["batchwatch", "llm", "batch", "observability"]

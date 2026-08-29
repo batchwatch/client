@@ -35,7 +35,7 @@
   "repository": {
     "type": "git",
     "url": "git+https://github.com/batchwatch/client.git",
-    "directory": "clients/typescript"
+    "directory": "typescript"
   },
   "scripts": {
     "test": "node --test \"test/*.test.ts\"",
