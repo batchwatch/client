@@ -128,3 +128,43 @@ fn key_is_deterministic_and_server_safe() {
         }
     }
 }
+
+#[test]
+fn distinct_same_second_measurements_get_different_start_keys() {
+    // Regression for the live 409 body_differs collision: started_at is
+    // second-resolution, so two DISTINCT same-second measurements of the same
+    // provider+model must NOT share a start key, or the server refuses the
+    // second write and it is lost. Same key + different body is exactly what the
+    // server rejects.
+    let rec = |input_tokens: i64| -> Vec<(String, Value)> {
+        vec![
+            ("provider".to_string(), Value::Str("openai".to_string())),
+            ("model".to_string(), Value::Str("gpt-5.6-sol".to_string())),
+            ("mode".to_string(), Value::Str("batch".to_string())),
+            ("started_at".to_string(), Value::Str("2026-08-25T10:00:00Z".to_string())),
+            ("input_tokens".to_string(), Value::Int(input_tokens)),
+        ]
+    };
+
+    let ka = idem_start(&rec(100));
+    let kb = idem_start(&rec(999));
+    assert!(
+        ka.starts_with("bw-start-") && kb.starts_with("bw-start-"),
+        "keys lost the readable prefix: {} / {}",
+        ka,
+        kb
+    );
+    assert_ne!(
+        ka, kb,
+        "two distinct same-second measurements shared a start key ({}) - the \
+         server would 409 the second and drop it",
+        ka
+    );
+
+    // An identical body still hashes to the same key (retry / replay dedup).
+    assert_eq!(
+        idem_start(&rec(100)),
+        ka,
+        "an identical body produced a different key - dedup would break"
+    );
+}
