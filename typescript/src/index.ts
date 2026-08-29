@@ -16,7 +16,7 @@
  * ```ts
  * import { Batchwatch } from 'batchwatch';
  *
- * const bw = new Batchwatch({ token: 'tk_...' });
+ * const bw = new Batchwatch({ token: 'bw_...' });
  *
  * if (await bw.shouldBatch('gpt-5.6-sol', { maxWait: '15m' })) {
  *   const job = await openai.batches.create(...);

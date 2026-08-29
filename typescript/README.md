@@ -23,7 +23,7 @@ directly.
 ```ts
 import { Batchwatch } from 'batchwatch';
 
-const bw = new Batchwatch({ token: 'tk_...' });   // falls back to $BATCHWATCH_TOKEN
+const bw = new Batchwatch({ token: 'bw_...' });   // falls back to $BATCHWATCH_TOKEN
 
 // 1. before you submit — does this belong in the queue?
 if (await bw.shouldBatch('gpt-5.6-sol', { maxWait: '15m' })) {

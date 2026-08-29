@@ -30,7 +30,7 @@ batchwatch = { git = "https://github.com/batchwatch/client", branch = "main" }
 ```rust
 use batchwatch::{Batchwatch, Options, TrackOpts, DoneOpts, Advice};
 
-let bw = Batchwatch::new(Options::default().token("tk_...")); // falls back to $BATCHWATCH_TOKEN
+let bw = Batchwatch::new(Options::default().token("bw_...")); // falls back to $BATCHWATCH_TOKEN
 
 // 1. before you submit — does this belong in the queue?
 if bw.should_batch("gpt-5.6-sol", Advice::default().max_wait("15m")) {

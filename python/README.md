@@ -22,7 +22,7 @@ or copy `src/batchwatch/` into your project — it is two files.
 ```python
 from batchwatch import Batchwatch
 
-bw = Batchwatch(token="tk_...")        # token optional; falls back to $BATCHWATCH_TOKEN
+bw = Batchwatch(token="bw_...")        # token optional; falls back to $BATCHWATCH_TOKEN
 
 # 1. before you submit — does this belong in the queue?
 if bw.should_batch("gpt-5.6-sol", max_wait="15m"):

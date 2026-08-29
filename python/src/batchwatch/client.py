@@ -15,7 +15,7 @@ timestamps. There is no field to put text in, by construction.
 
     from batchwatch import Batchwatch
 
-    bw = Batchwatch(token="tk_...")            # token is optional
+    bw = Batchwatch(token="bw_...")            # token is optional
 
     # 1) before you submit: does this belong in the queue?
     if bw.should_batch("gpt-5.6-sol", max_wait="15m"):
