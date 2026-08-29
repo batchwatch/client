@@ -109,3 +109,27 @@ test('the key is deterministic and honors the server contract', () => {
     assert.ok(![...k].some((c) => c.charCodeAt(0) < 0x20 || c.charCodeAt(0) === 0x7f));
   }
 });
+
+test('two distinct measurements in one second get DIFFERENT start keys', () => {
+  // Regression for the live 409 body_differs collision: started_at is
+  // second-resolution, so two DISTINCT same-second measurements of the same
+  // provider+model must NOT share a start key, or the server refuses the second
+  // write and it is lost. Same key + different body is exactly what the server
+  // rejects.
+  const rec = (inputTokens: number) => ({
+    provider: 'openai', model: 'gpt-5.6-sol', mode: 'batch',
+    started_at: '2026-08-25T10:00:00Z', input_tokens: inputTokens,
+  });
+
+  const ka = idemStart(rec(100));
+  const kb = idemStart(rec(999));
+  assert.ok(ka.startsWith('bw-start-') && kb.startsWith('bw-start-'),
+    `keys lost the readable prefix: ${ka} / ${kb}`);
+  assert.notEqual(ka, kb,
+    `two distinct same-second measurements shared a start key (${ka}) - `
+    + 'the server would 409 the second and drop it');
+
+  // An identical body still hashes to the same key (retry / replay dedup).
+  assert.equal(idemStart(rec(100)), ka,
+    'an identical body produced a different key - dedup would break');
+});
