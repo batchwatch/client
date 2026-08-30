@@ -28,19 +28,18 @@
 # the ROOT-relative `<lang>` path the public repo checks out, not `clients/<lang>`.
 # Wiring an operator must complete before the first tag: docs/publish-staging-wiring.md.
 
-# NOW ON THE SELF-HOSTED RUNNER.
+# RUNS ON GITHUB-HOSTED RUNNERS (ubuntu-latest).
 #
-# ci.yml, deploy.yml, clients.yml, nightly.yml and backup.yml already moved to
-# the self-hosted lab01 runner when the account's included Actions minutes ran
-# out. This file now joins them: GitHub-hosted runners are refused ("spending
-# limit") until the quota resets, so the publish jobs run on the
-# `[self-hosted, linux, x64]` runner too. The setup actions (setup-go,
-# setup-python, setup-node, setup-dotnet, setup-ruby, and the rust toolchain)
-# download their own toolchains, so the runner does not need them preinstalled.
-#
-# This is first-run-verified on the self-hosted runner: the toolchains have not
-# yet been exercised on it by a real tag. Cut a test tag to confirm each job's
-# setup action resolves before relying on a production release.
+# A previous change moved these jobs to the self-hosted lab01 runner while the
+# account's included Actions minutes were exhausted. That was REVERTED: this
+# workflow ships into the public `batchwatch/client` repo, which has NO
+# self-hosted runner registered, and the lab01 box lacks the go/rust/ruby
+# toolchains these jobs need. The revert (source 1f303fb) is what unblocked the
+# v0.2.1 release. Every job below therefore runs on `ubuntu-latest`; the setup
+# actions (setup-go, setup-python, setup-node, setup-dotnet, setup-ruby, and the
+# rust toolchain) provide the toolchains. Do NOT move these jobs to
+# `[self-hosted, ...]` again without first registering a runner on the public
+# repo AND installing every client toolchain on it.
 
 name: Publish (on tag)
 
@@ -149,6 +148,15 @@ jobs:
   # --------------------------------------------------------------- python
   # PyPI via token. Builds an sdist + wheel and uploads with twine. Skips
   # cleanly without PYPI_TOKEN.
+  #
+  # IDEMPOTENT (#169). A re-run on an already-published tag used to fail with
+  # "Error during upload" because PyPI, like every registry here, refuses to
+  # republish an immutable version. Before building, ask PyPI whether THIS exact
+  # version is already there via its JSON read endpoint; 200 = it exists, so log
+  # a deliberate skip and stop the job green. A genuine publish failure still
+  # reds the job - we only skip after a POSITIVE "already exists" answer, and any
+  # answer that is neither a clean 200 nor a clean 404 fails the check loudly
+  # rather than guessing. No `|| true`, no `continue-on-error`.
   python:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -162,13 +170,32 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - name: Already published? (PyPI)
+        id: check
+        run: |
+          ver="$(grep -m1 -E '^version[[:space:]]*=' pyproject.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+          test -n "$ver" || { echo "could not read version from pyproject.toml"; exit 1; }
+          url="https://pypi.org/pypi/batchwatch/${ver}/json"
+          code="$(curl -sS -o /dev/null -w '%{http_code}' "$url")"
+          echo "GET $url -> $code"
+          case "$code" in
+            200) echo "already published batchwatch@${ver} on PyPI, skipping"
+                 echo "published=true" >> "$GITHUB_OUTPUT" ;;
+            404) echo "batchwatch@${ver} not on PyPI yet - will publish"
+                 echo "published=false" >> "$GITHUB_OUTPUT" ;;
+            *)   echo "unexpected HTTP $code from PyPI - cannot tell if the version exists; failing loudly rather than skipping or blindly publishing"
+                 exit 1 ;;
+          esac
       - name: Build sdist + wheel
+        if: steps.check.outputs.published != 'true'
         run: |
           python -m pip install --upgrade pip build twine
           python -m build
       - name: Metadata check before upload
+        if: steps.check.outputs.published != 'true'
         run: python -m twine check dist/*
       - name: Upload to PyPI
+        if: steps.check.outputs.published != 'true'
         env:
           TWINE_USERNAME: __token__
           TWINE_PASSWORD: ${{ secrets.PYPI_TOKEN }}
@@ -177,6 +204,13 @@ jobs:
   # ----------------------------------------------------------- typescript
   # npm via token. `dist/` is generated and gitignored, so `npm run build` must
   # run before publish. Skips cleanly without NPM_TOKEN.
+  #
+  # IDEMPOTENT (#169). A re-run used to fail with "npm error code E403" - npm
+  # forbids republishing an existing version. Ask the npm registry whether this
+  # exact version-document exists first: GET /batchwatch/<ver> returns 200 when
+  # the version is published and 404 when it is not. Skip green on 200; publish
+  # on 404; fail loudly on anything else. A real publish error still reds the
+  # job (no error-swallowing).
   typescript:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -191,11 +225,29 @@ jobs:
         with:
           node-version: '20'
           registry-url: 'https://registry.npmjs.org'
+      - name: Already published? (npm)
+        id: check
+        run: |
+          ver="$(node -p "require('./package.json').version")"
+          test -n "$ver" || { echo "could not read version from package.json"; exit 1; }
+          url="https://registry.npmjs.org/batchwatch/${ver}"
+          code="$(curl -sS -o /dev/null -w '%{http_code}' "$url")"
+          echo "GET $url -> $code"
+          case "$code" in
+            200) echo "already published batchwatch@${ver} on npm, skipping"
+                 echo "published=true" >> "$GITHUB_OUTPUT" ;;
+            404) echo "batchwatch@${ver} not on npm yet - will publish"
+                 echo "published=false" >> "$GITHUB_OUTPUT" ;;
+            *)   echo "unexpected HTTP $code from the npm registry - cannot tell if the version exists; failing loudly rather than skipping or blindly publishing"
+                 exit 1 ;;
+          esac
       - name: Install + build dist/
+        if: steps.check.outputs.published != 'true'
         run: |
           npm install
           npm run build
       - name: Publish to npm
+        if: steps.check.outputs.published != 'true'
         run: npm publish --access public
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -203,6 +255,13 @@ jobs:
   # ---------------------------------------------------------------- rust
   # crates.io via token. `cargo publish` builds and verifies itself before
   # upload. Skips cleanly without CARGO_TOKEN.
+  #
+  # IDEMPOTENT (#169). A re-run used to fail with "crate batchwatch@<ver>
+  # already exists on crates.io index". Ask crates.io first via its versioned
+  # API: GET /api/v1/crates/<crate>/<ver> is 200 when the version exists and 404
+  # otherwise. crates.io REJECTS a request with no User-Agent (403), so the
+  # check sends one. Skip green on 200; publish on 404; fail loudly on anything
+  # else. `cargo publish` is unchanged, so a genuine publish error still reds.
   rust:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -213,7 +272,26 @@ jobs:
         working-directory: rust
     steps:
       - uses: actions/checkout@v4
+      - name: Already published? (crates.io)
+        id: check
+        run: |
+          crate="$(grep -m1 -E '^name[[:space:]]*=' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+          ver="$(grep -m1 -E '^version[[:space:]]*=' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+          test -n "$crate" && test -n "$ver" || { echo "could not read name/version from Cargo.toml"; exit 1; }
+          url="https://crates.io/api/v1/crates/${crate}/${ver}"
+          # crates.io 403s a UA-less request, so a User-Agent is mandatory here.
+          code="$(curl -sS -A 'batchwatch-publish-idempotency-check (https://github.com/batchwatch/client)' -o /dev/null -w '%{http_code}' "$url")"
+          echo "GET $url -> $code"
+          case "$code" in
+            200) echo "already published ${crate}@${ver} on crates.io, skipping"
+                 echo "published=true" >> "$GITHUB_OUTPUT" ;;
+            404) echo "${crate}@${ver} not on crates.io yet - will publish"
+                 echo "published=false" >> "$GITHUB_OUTPUT" ;;
+            *)   echo "unexpected HTTP $code from crates.io - cannot tell if the version exists; failing loudly rather than skipping or blindly publishing"
+                 exit 1 ;;
+          esac
       - name: Publish to crates.io
+        if: steps.check.outputs.published != 'true'
         run: cargo publish --token "${{ secrets.CARGO_TOKEN }}"
 
   # ---------------------------------------------------------------- ruby
@@ -223,6 +301,14 @@ jobs:
   # push is authenticated by a short-lived OIDC credential instead. This runs on
   # every tag; the push only succeeds once Andreas configures the RubyGems
   # trusted publisher for the gem (see docs/packaging-publish.md).
+  #
+  # IDEMPOTENT (#169). A re-run used to fail with exit code 1 because RubyGems
+  # refuses to overwrite an existing version. RubyGems has no per-version status
+  # endpoint, so ask its versions LIST: GET /api/v1/versions/<gem>.json returns
+  # a JSON array of every published version (200), or 404 when the gem has never
+  # been published at all (which means "not published" -> go ahead). Skip green
+  # only when THIS version is present in that list. Fail loudly on any other
+  # response. `gem push` is unchanged, so a real push failure still reds.
   ruby:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -238,12 +324,37 @@ jobs:
       - uses: ruby/setup-ruby@v1
         with:
           ruby-version: '3.1'
+      - name: Already published? (RubyGems)
+        id: check
+        run: |
+          ver="$(ruby -Ilib -e 'require "batchwatch"; print Batchwatch::VERSION')"
+          test -n "$ver" || { echo "could not read Batchwatch::VERSION"; exit 1; }
+          url="https://rubygems.org/api/v1/versions/batchwatch.json"
+          body="$(mktemp)"
+          code="$(curl -sS -o "$body" -w '%{http_code}' "$url")"
+          echo "GET $url -> $code"
+          case "$code" in
+            200) if jq -e --arg v "$ver" 'any(.[]; .number == $v)' "$body" >/dev/null; then
+                   echo "already published batchwatch@${ver} on RubyGems, skipping"
+                   echo "published=true" >> "$GITHUB_OUTPUT"
+                 else
+                   echo "batchwatch@${ver} not in the RubyGems version list - will publish"
+                   echo "published=false" >> "$GITHUB_OUTPUT"
+                 fi ;;
+            404) echo "gem batchwatch has never been published on RubyGems - will publish"
+                 echo "published=false" >> "$GITHUB_OUTPUT" ;;
+            *)   echo "unexpected HTTP $code from RubyGems - cannot tell if the version exists; failing loudly rather than skipping or blindly publishing"
+                 exit 1 ;;
+          esac
       - name: Build gem
+        if: steps.check.outputs.published != 'true'
         run: gem build batchwatch.gemspec
       # Exchanges the job's OIDC token for a short-lived RubyGems API key and
       # writes it where `gem push` reads it - no committed token, no OTP.
       - uses: rubygems/configure-rubygems-credentials@main
+        if: steps.check.outputs.published != 'true'
       - name: Push to RubyGems
+        if: steps.check.outputs.published != 'true'
         run: gem push batchwatch-*.gem
 
   # --------------------------------------------------------------- dotnet
@@ -252,6 +363,14 @@ jobs:
   # exchanges the job's OIDC token for a short-lived API key. This runs on every
   # tag; the push only succeeds once the nuget.org trusted-publishing policy for
   # account `batchwatch` is confirmed (see docs/packaging-publish.md).
+  #
+  # IDEMPOTENT (#169). A re-run would re-push an already-indexed version. Ask the
+  # NuGet flat-container index whether this exact version exists first: GET
+  # /v3-flatcontainer/<id-lowercased>/<ver>/<id-lowercased>.nuspec is 200 when
+  # the version is published and 404 otherwise. Skip green on 200; publish on
+  # 404; fail loudly on anything else. `--skip-duplicate` is kept as a
+  # belt-and-suspenders (it swallows ONLY a true duplicate, never a real push
+  # failure), but the deliberate logged skip is the primary, explicit signal.
   dotnet:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -267,14 +386,35 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0'
+      - name: Already published? (NuGet)
+        id: check
+        run: |
+          id="$(grep -m1 -oE '<PackageId>[^<]+</PackageId>' Batchwatch.csproj | sed -E 's/<[^>]+>//g')"
+          ver="$(grep -m1 -oE '<Version>[^<]+</Version>' Batchwatch.csproj | sed -E 's/<[^>]+>//g')"
+          test -n "$id" && test -n "$ver" || { echo "could not read PackageId/Version from Batchwatch.csproj"; exit 1; }
+          idl="$(printf '%s' "$id" | tr '[:upper:]' '[:lower:]')"
+          url="https://api.nuget.org/v3-flatcontainer/${idl}/${ver}/${idl}.nuspec"
+          code="$(curl -sS -o /dev/null -w '%{http_code}' "$url")"
+          echo "GET $url -> $code"
+          case "$code" in
+            200) echo "already published ${id}@${ver} on NuGet, skipping"
+                 echo "published=true" >> "$GITHUB_OUTPUT" ;;
+            404) echo "${id}@${ver} not on NuGet yet - will publish"
+                 echo "published=false" >> "$GITHUB_OUTPUT" ;;
+            *)   echo "unexpected HTTP $code from NuGet - cannot tell if the version exists; failing loudly rather than skipping or blindly publishing"
+                 exit 1 ;;
+          esac
       - name: Pack .nupkg
+        if: steps.check.outputs.published != 'true'
         run: dotnet pack -c Release -o "${{ runner.temp }}/nupkg"
       - name: Log in to NuGet via OIDC
+        if: steps.check.outputs.published != 'true'
         id: nuget-login
         uses: NuGet/login@v1
         with:
           user: batchwatch
       - name: Push to NuGet
+        if: steps.check.outputs.published != 'true'
         run: >
           dotnet nuget push "${{ runner.temp }}/nupkg/*.nupkg"
           --api-key "${{ steps.nuget-login.outputs.NUGET_API_KEY }}"
@@ -306,11 +446,39 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: '17'
+      # IDEMPOTENT (#169). This is the job the PM flagged as the worst signal:
+      # on a re-run it is marked FAILURE while the artifact is fully published
+      # and signed on Central. Ask Maven Central's public repo first: GET
+      # /maven2/<group-as-path>/<artifact>/<ver>/ is 200 when the coordinate is
+      # published and 404 otherwise. Skip green on 200; publish on 404; fail
+      # loudly on anything else. The signing + `mvn deploy` steps are unchanged,
+      # so a genuine publish failure still reds the job (no error-swallowing).
+      - name: Already published? (Maven Central)
+        id: check
+        run: |
+          gid="$(grep -m1 -oE '<groupId>[^<]+</groupId>' pom.xml | sed -E 's/<[^>]+>//g')"
+          aid="$(grep -m1 -oE '<artifactId>[^<]+</artifactId>' pom.xml | sed -E 's/<[^>]+>//g')"
+          ver="$(grep -m1 -oE '<version>[^<]+</version>' pom.xml | sed -E 's/<[^>]+>//g')"
+          test -n "$gid" && test -n "$aid" && test -n "$ver" || { echo "could not read groupId/artifactId/version from pom.xml"; exit 1; }
+          gpath="$(printf '%s' "$gid" | tr '.' '/')"
+          url="https://repo1.maven.org/maven2/${gpath}/${aid}/${ver}/"
+          code="$(curl -sSL -o /dev/null -w '%{http_code}' "$url")"
+          echo "GET $url -> $code"
+          case "$code" in
+            200) echo "already published ${gid}:${aid}:${ver} on Maven Central, skipping"
+                 echo "published=true" >> "$GITHUB_OUTPUT" ;;
+            404) echo "${gid}:${aid}:${ver} not on Maven Central yet - will publish"
+                 echo "published=false" >> "$GITHUB_OUTPUT" ;;
+            *)   echo "unexpected HTTP $code from Maven Central - cannot tell if the version exists; failing loudly rather than skipping or blindly publishing"
+                 exit 1 ;;
+          esac
       - name: Import the GPG signing key
+        if: steps.check.outputs.published != 'true'
         env:
           MAVEN_GPG_KEY: ${{ secrets.MAVEN_GPG_KEY }}
         run: echo "$MAVEN_GPG_KEY" | gpg --batch --import
       - name: Write Maven settings.xml with the Central server
+        if: steps.check.outputs.published != 'true'
         env:
           CENTRAL_USERNAME: ${{ secrets.CENTRAL_USERNAME }}
           CENTRAL_TOKEN: ${{ secrets.CENTRAL_TOKEN }}
@@ -328,6 +496,7 @@ jobs:
           </settings>
           EOF
       - name: Build, sign and publish to Maven Central
+        if: steps.check.outputs.published != 'true'
         # The passphrase is passed ONLY via the MAVEN_GPG_PASSPHRASE env var below,
         # which maven-gpg-plugin 3.2.4 reads automatically (its `passphraseEnvName`
         # default) and hands to gpg through the loopback pinentry the pom configures.

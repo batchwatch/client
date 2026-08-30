@@ -166,7 +166,14 @@
                         <configuration>
                             <publishingServerId>central</publishingServerId>
                             <autoPublish>true</autoPublish>
-                            <waitUntil>published</waitUntil>
+                            <!-- Wait only until the signed bundle is UPLOADED, not until
+                                 Central reports it published. Plugin 0.5.0 can't parse the
+                                 `warnings` field Central now returns in the published-poll
+                                 status response (UnrecognizedPropertyException), so waiting
+                                 for `published` fails the job even though autoPublish still
+                                 releases the deployment automatically and asynchronously.
+                                 `uploaded` greens the job the moment the bundle is up. -->
+                            <waitUntil>uploaded</waitUntil>
                         </configuration>
                     </plugin>
                 </plugins>
