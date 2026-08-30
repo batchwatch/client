@@ -328,13 +328,18 @@ jobs:
           </settings>
           EOF
       - name: Build, sign and publish to Maven Central
+        # The passphrase is passed ONLY via the MAVEN_GPG_PASSPHRASE env var below,
+        # which maven-gpg-plugin 3.2.4 reads automatically (its `passphraseEnvName`
+        # default) and hands to gpg through the loopback pinentry the pom configures.
+        # It is deliberately NOT on the mvn command line: -Dgpg.passphrase=... is
+        # deprecated/warned-about since the plugin's 3.2.0 "best practices" change and
+        # would expose the secret in the process table.
         env:
           CENTRAL_USERNAME: ${{ secrets.CENTRAL_USERNAME }}
           CENTRAL_TOKEN: ${{ secrets.CENTRAL_TOKEN }}
           MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
         run: >
           mvn -f pom.xml -Prelease -DskipTests -B deploy
-          -Dgpg.passphrase="$MAVEN_GPG_PASSPHRASE"
 
   # ----------------------------------------------------------------- php
   # Packagist PULLS from the repo itself when a tag is pushed - it is a webhook

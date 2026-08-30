@@ -56,8 +56,6 @@
     <properties>
         <maven.compiler.release>17</maven.compiler.release>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-        <!-- Overridden by the release job with -Dgpg.passphrase=...; kept out of the POM. -->
-        <gpg.keyname></gpg.keyname>
     </properties>
 
     <!-- No <dependencies>: the client runs on the bare JDK. -->
@@ -122,9 +120,16 @@
             <build>
                 <plugins>
                     <!-- Sign the jar, -sources, -javadoc and the POM. Central rejects
-                         any unsigned artifact. Loopback pinentry lets the passphrase
-                         arrive on the command line (-Dgpg.passphrase=...) in CI, where
-                         there is no interactive agent. -->
+                         any unsigned artifact. In CI there is no interactive agent, so
+                         the passphrase is read from the MAVEN_GPG_PASSPHRASE environment
+                         variable (the plugin's passphraseEnvName default, since 3.2.0)
+                         and handed to gpg via loopback pinentry; it is NEVER placed on
+                         the mvn command line, because the gpg.passphrase property is
+                         deprecated and warned about since 3.2.0 and would leak the
+                         secret into the process table. The batch gpg argument keeps gpg
+                         fully non-interactive. No key name is configured: the runner
+                         keyring holds exactly one secret key, so gpg's default key is
+                         unambiguous. -->
                     <plugin>
                         <groupId>org.apache.maven.plugins</groupId>
                         <artifactId>maven-gpg-plugin</artifactId>
@@ -140,6 +145,7 @@
                                     <gpgArguments>
                                         <arg>--pinentry-mode</arg>
                                         <arg>loopback</arg>
+                                        <arg>--batch</arg>
                                     </gpgArguments>
                                 </configuration>
                             </execution>
