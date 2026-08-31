@@ -268,11 +268,26 @@ jobs:
   # IDEMPOTENT (#169), same shape as the typescript job: GET
   # /batchwatch-mcp/<ver> is 200 when the version is published and 404 when it
   # is not. Skip green on 200; publish on 404; fail loudly on anything else.
+  #
+  # AND THEN register in the official MCP registry (registry.modelcontextprotocol.io,
+  # the one that feeds client-side discovery + the directories that mirror it),
+  # #352. That registry verifies package OWNERSHIP by reading the `mcpName` field
+  # out of the npm package.json and requiring it to equal the server.json `name`
+  # (io.github.batchwatch/batchwatch-mcp) - so the npm publish MUST land first,
+  # and this job publishes npm then registers, in that order, in one job.
+  # Auth is GitHub Actions OIDC (`mcp-publisher login github-oidc`): no stored
+  # token, and the OIDC identity is this repo's owner (batchwatch), which is what
+  # authorises the io.github.batchwatch/* namespace. Requires `id-token: write`.
+  # The registration is idempotent the same way npm is: it asks the registry
+  # whether this exact server version is already listed and skips if so.
   mcp:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     needs: gate
     if: needs.gate.outputs.npm == 'true'
+    permissions:
+      id-token: write   # OIDC token for `mcp-publisher login github-oidc`
+      contents: read
     defaults:
       run:
         working-directory: mcp
@@ -307,6 +322,55 @@ jobs:
         run: npm publish --access public
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      # --- Official MCP registry (registry.modelcontextprotocol.io) ------------
+      # The registry reads mcpName out of the PUBLISHED npm package to verify
+      # ownership, so wait until this version is actually resolvable on npm
+      # before registering (a fresh publish can lag a few seconds on the CDN).
+      - name: Wait for the npm version to be resolvable (ownership check reads it)
+        run: |
+          name="$(node -p "require('./package.json').name")"
+          ver="$(node -p "require('./package.json').version")"
+          url="https://registry.npmjs.org/${name}/${ver}"
+          for i in $(seq 1 30); do
+            code="$(curl -sS -o /dev/null -w '%{http_code}' "$url")"
+            if [ "$code" = "200" ]; then echo "npm has ${name}@${ver}"; exit 0; fi
+            echo "waiting for ${name}@${ver} on npm (attempt $i, HTTP $code)"; sleep 5
+          done
+          echo "npm did not surface ${name}@${ver} in time - not registering against a version the registry cannot verify"
+          exit 1
+      - name: Already in the MCP registry? (idempotency)
+        id: mcpcheck
+        run: |
+          sname="$(node -p "require('./server.json').name")"
+          sver="$(node -p "require('./server.json').version")"
+          test -n "$sname" && test -n "$sver" || { echo "could not read name/version from server.json"; exit 1; }
+          body="$(curl -sS "https://registry.modelcontextprotocol.io/v0/servers?search=${sname}")"
+          if printf '%s' "$body" | node -e "
+            let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{
+              const j=JSON.parse(s); const want=process.argv[1], ver=process.argv[2];
+              const hit=(j.servers||[]).some(e=>(e.server||e).name===want && (e.server||e).version===ver);
+              process.exit(hit?0:1);
+            });" "$sname" "$sver"; then
+            echo "already registered ${sname}@${sver} - skipping"
+            echo "registered=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "${sname}@${sver} not in the MCP registry yet - will register"
+            echo "registered=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install mcp-publisher
+        if: steps.mcpcheck.outputs.registered != 'true'
+        run: |
+          curl -sL "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_linux_amd64.tar.gz" \
+            | tar xz mcp-publisher
+      - name: Validate server.json
+        if: steps.mcpcheck.outputs.registered != 'true'
+        run: ./mcp-publisher validate server.json
+      - name: Authenticate to the MCP registry (GitHub OIDC)
+        if: steps.mcpcheck.outputs.registered != 'true'
+        run: ./mcp-publisher login github-oidc
+      - name: Register in the MCP registry
+        if: steps.mcpcheck.outputs.registered != 'true'
+        run: ./mcp-publisher publish server.json
 
   # ---------------------------------------------------------------- rust
   # crates.io via token. `cargo publish` builds and verifies itself before

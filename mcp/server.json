@@ -1,0 +1,23 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.batchwatch/batchwatch-mcp",
+  "description": "Ask batchwatch whether to batch a job and get the real measured queue evidence, not a guess.",
+  "version": "0.1.1",
+  "websiteUrl": "https://batchwatch.dev",
+  "repository": {
+    "url": "https://github.com/batchwatch/client",
+    "source": "github",
+    "subfolder": "mcp"
+  },
+  "packages": [
+    {
+      "registryType": "npm",
+      "registryBaseUrl": "https://registry.npmjs.org",
+      "identifier": "batchwatch-mcp",
+      "version": "0.1.1",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

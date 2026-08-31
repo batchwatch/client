@@ -31,7 +31,7 @@ import {
 const BASE = (process.env.BATCHWATCH_URL || 'https://batchwatch.dev').replace(/\/+$/, '');
 const TOKEN = process.env.BATCHWATCH_TOKEN || null; // optional: without a key the data is delayed, not absent
 const TIMEOUT_MS = Number(process.env.BATCHWATCH_TIMEOUT_MS || 8000);
-const VERSION = '0.1.0';
+const VERSION = '0.1.1';
 
 /* One place to explain the whole product to the calling model, so it does not
  * present a p50 as an arrival time. Reused in the server info and in the

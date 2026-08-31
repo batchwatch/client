@@ -1,10 +1,11 @@
 {
   "name": "batchwatch-mcp",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "MCP server for batchwatch — let an agent ASK 'should I batch this?' and get the real queue evidence, not a guess.",
   "type": "module",
   "author": "Andreas Graae",
   "license": "MIT",
+  "mcpName": "io.github.batchwatch/batchwatch-mcp",
   "homepage": "https://batchwatch.dev",
   "repository": {
     "type": "git",
