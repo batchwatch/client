@@ -11,12 +11,12 @@ Standard library only. No dependencies, and none planned.
 
 ## Install
 
-Install straight from the repo:
+    pip install batchwatch
 
-    pip install git+https://github.com/batchwatch/client#subdirectory=python
+On [PyPI](https://pypi.org/project/batchwatch/). Or install straight from the
+repo, or copy `src/batchwatch/` into your project — it is two files:
 
-or copy `src/batchwatch/` into your project — it is two files. A PyPI release is
-on the way.
+    pip install "git+https://github.com/batchwatch/client#subdirectory=python"
 
 ## Two lines
 
@@ -172,6 +172,35 @@ low — measured at 3.4x too low on a real model — and nothing in the response
 would tell you. If you know a ceiling, pass `max_tokens` instead and the
 answer comes back labelled as a ceiling.
 
+## Read your own contributions and key status
+
+Two read routes, both keyed to your own token. They are the readback for
+`track()`: there is no route to a single call by id, so `my_calls()` is how you
+confirm a measurement landed.
+
+```python
+bw = Batchwatch(token="bw_...")
+
+# everything this key has contributed
+mine = bw.my_calls()
+print(mine["count"], "calls")
+for call in mine["calls"]:
+    print(call["model"], call["status"], call["duration_s"])
+
+# page through — pagination is keyed on started_server, never an offset, so a
+# row arriving mid-walk cannot make you skip anything. Follow "next" (or pass
+# after=<unix seconds>) until it is null.
+mine = bw.my_calls(after=1787666964, limit=100)
+
+# your tier, whether you are contributing, and your quota
+status = bw.key_status()
+print(status["tier"], status["contributing"], status["quota"]["calls_left"])
+```
+
+Both require a key and, like `subscribe()`, do **not** fail open — without a
+token there is nothing to read, so they raise `BatchwatchAuthError` rather than
+return an empty answer that reads like "no contributions".
+
 ## Spooling
 
 When a measurement cannot be delivered, the completed record is appended to a
@@ -229,6 +258,8 @@ in CI.
   - `job.retry_failed(resubmit, result=None) -> BatchJob | None` — resubmit only the failed subset, idempotently
   - poll cadence: `poll_base` / `poll_floor` / `poll_ceiling` / `poll_backoff` / `poll_jitter` / `use_p50_cadence`
   - override the provider shape with `poll=` / `cancel=` / `result_of=` / `succeeded=` / `expired=`
+- `my_calls(after=None, limit=None) -> dict` — this key's own contributions (`GET /v1/calls/mine`); requires a key, follows `next`/`after` for pagination
+- `key_status() -> dict` — this key's tier / contribution status / quota (`GET /v1/keys/current`); requires a key
 - `flush(timeout=5.0) -> bool` — wait for outstanding submissions before exit
 - `flush_spool(timeout=None) -> int` — send what is on disk, returns accepted
 

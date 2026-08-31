@@ -13,7 +13,7 @@
 //!   synchronous call is [`Batchwatch::should_batch`], and it returns the
 //!   caller's own default when it cannot answer.
 //! - **It never sends content.** The body is built from a fixed allowlist of
-//!   twelve fields (see [`fields::ALLOWED_FIELDS`] and [`fields::strip`]); there
+//!   sixteen fields (see [`fields::ALLOWED_FIELDS`] and [`fields::strip`]); there
 //!   is no field to put free text in.
 //!
 //! ```no_run
@@ -30,12 +30,19 @@
 
 pub mod fields;
 pub mod http;
+pub mod job;
 pub mod json;
 
 mod client;
 mod spool;
 
-pub use client::{Advice, Batchwatch, DoneOpts, Logger, Options, TrackOpts, Tracking};
+pub use client::{
+    Advice, Batchwatch, BatchwatchAuthError, DoneOpts, Logger, Options, Subscribe, TrackOpts,
+    Tracking,
+};
+pub use job::{
+    BatchHandle, BatchJob, BatchJobError, BatchOpts, BatchResult, Handle, PollState,
+};
 pub use spool::{Record, Spool};
 
 use std::sync::{Arc, Mutex, Once};

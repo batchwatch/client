@@ -1,0 +1,224 @@
+{
+  "//": "CONFORMANCE MANIFEST — the client contract the 9 SDKs must all satisfy.",
+  "//readme": "This is the single declarative source of truth for what every batchwatch client library promises. clients/conformance/check.py greps each SDK's own source (and its own tests) for the capability, per language, with a language-specific pattern — never a loose cross-language match, because a loose match is exactly how a Python-only feature was reported as shipped everywhere (card #305). A capability that a language genuinely cannot or should not carry gets an EXPLICIT, justified `exempt` entry keyed by language — a recorded exemption is fine; a silent gap is the defect this file exists to stop. To ADD a language: add it to `languages` and satisfy (or exempt) every capability, or CI goes red. To ADD a capability: add it here and implement it in all nine, or exempt with a reason.",
+
+  "languages": ["python", "typescript", "go", "rust", "ruby", "php", "java", "dotnet", "cpp"],
+
+  "roots": {
+    "python": {"src": ["clients/python/src"], "test": ["clients/python/tests"]},
+    "typescript": {"src": ["clients/typescript/src"], "test": ["clients/typescript/test"]},
+    "go": {"src": ["clients/go"], "test": ["clients/go"], "test_suffix": "_test.go"},
+    "rust": {"src": ["clients/rust/src"], "test": ["clients/rust/tests"]},
+    "ruby": {"src": ["clients/ruby/lib"], "test": ["clients/ruby/test"]},
+    "php": {"src": ["clients/php/src"], "test": ["clients/php/tests"]},
+    "java": {"src": ["clients/java/src/main"], "test": ["clients/java/src/test"]},
+    "dotnet": {"src": ["clients/dotnet/src"], "test": ["clients/dotnet/tests"]},
+    "cpp": {"src": ["clients/cpp/src", "clients/cpp/include"], "test": ["clients/cpp/tests"]}
+  },
+
+  "capabilities": [
+    {
+      "id": "should_batch",
+      "title": "should_batch() — the batch/sync verdict as a bool",
+      "why": "The core advisory call every SDK has shipped since the first release.",
+      "detect": {
+        "python": "def should_batch\\b",
+        "typescript": "\\bshouldBatch\\s*\\(",
+        "go": "func \\(bw \\*Batchwatch\\) ShouldBatch\\b",
+        "rust": "pub fn should_batch\\b",
+        "ruby": "def should_batch\\b",
+        "php": "function shouldBatch\\b",
+        "java": "\\bshouldBatch\\s*\\(",
+        "dotnet": "\\bShouldBatchAsync\\b",
+        "cpp": "should_batch\\s*\\("
+      }
+    },
+    {
+      "id": "advice",
+      "title": "advice() — the full verdict object incl. deadline argument",
+      "why": "The richer call behind should_batch; also carries max_wait/deadline.",
+      "detect": {
+        "python": "def advice\\b",
+        "typescript": "\\badvice\\s*\\(",
+        "go": "func \\(bw \\*Batchwatch\\) AdviceResult\\b",
+        "rust": "pub fn advice\\b",
+        "ruby": "def advice\\b",
+        "php": "function advice\\b",
+        "java": "\\badvice\\s*\\(",
+        "dotnet": "\\bAdviceAsync\\b",
+        "cpp": "\\badvice\\s*\\("
+      }
+    },
+    {
+      "id": "track",
+      "title": "track() — measure one call, fire-and-forget, no content",
+      "why": "The measurement path — the data flywheel every SDK feeds.",
+      "detect": {
+        "python": "def track\\b",
+        "typescript": "\\btrack\\s*\\(",
+        "go": "func \\(bw \\*Batchwatch\\) Track\\b",
+        "rust": "pub fn track\\b",
+        "ruby": "def track\\b",
+        "php": "function track\\b",
+        "java": "public Tracking track\\b",
+        "dotnet": "public Tracking Track\\b",
+        "cpp": "\\btrack\\s*\\("
+      }
+    },
+    {
+      "id": "spool",
+      "title": "spool — offline durability + replay of measurements",
+      "why": "Fail-open persistence so a measurement survives an unreachable server.",
+      "detect": {
+        "python": "def flush_spool\\b",
+        "typescript": "\\bflushSpool\\s*\\(",
+        "go": "func \\(bw \\*Batchwatch\\) FlushSpool\\b",
+        "rust": "pub fn flush_spool\\b",
+        "ruby": "def flush_spool\\b",
+        "php": "function flushSpool\\b",
+        "java": "public int flushSpool\\b",
+        "dotnet": "\\bFlushSpoolAsync\\b",
+        "cpp": "flush_spool\\s*\\("
+      }
+    },
+    {
+      "id": "read_own",
+      "title": "my_calls() + key_status() — read your OWN contributions and quota (#258)",
+      "why": "GET /v1/calls/mine + /v1/keys/current: the only per-key readback there is.",
+      "detect": {
+        "python": ["def my_calls\\b", "def key_status\\b"],
+        "typescript": ["\\bmyCalls\\s*\\(", "\\bkeyStatus\\s*\\("],
+        "go": ["func \\(bw \\*Batchwatch\\) MyCalls\\b", "func \\(bw \\*Batchwatch\\) KeyStatus\\b"],
+        "rust": ["pub fn my_calls\\b", "pub fn key_status\\b"],
+        "ruby": ["def my_calls\\b", "def key_status\\b"],
+        "php": ["function myCalls\\b", "function keyStatus\\b"],
+        "java": ["\\bmyCalls\\s*\\(", "\\bkeyStatus\\s*\\("],
+        "dotnet": ["\\bMyCallsAsync\\b", "\\bKeyStatusAsync\\b"],
+        "cpp": ["my_calls\\s*\\(", "key_status\\s*\\("]
+      },
+      "test_detect": {
+        "python": "/v1/calls/mine",
+        "typescript": "/v1/calls/mine",
+        "go": "/v1/calls/mine",
+        "rust": "/v1/calls/mine",
+        "ruby": "/v1/calls/mine",
+        "php": "/v1/calls/mine",
+        "java": "/v1/calls/mine",
+        "dotnet": "/v1/calls/mine",
+        "cpp": "/v1/calls/mine"
+      }
+    },
+    {
+      "id": "subscribe",
+      "title": "subscribe() / subscriptions() / unsubscribe() — outage alert channel (#274)",
+      "why": "POST/GET/DELETE /v1/subscriptions: the 'own the outage moment' channel.",
+      "detect": {
+        "python": ["def subscribe\\b", "def subscriptions\\b", "def unsubscribe\\b"],
+        "typescript": ["\\bsubscribe\\s*\\(", "\\bsubscriptions\\s*\\(", "\\bunsubscribe\\s*\\("],
+        "go": ["func \\(bw \\*Batchwatch\\) Subscribe\\b", "func \\(bw \\*Batchwatch\\) Subscriptions\\b", "func \\(bw \\*Batchwatch\\) Unsubscribe\\b"],
+        "rust": ["pub fn subscribe\\b", "pub fn subscriptions\\b", "pub fn unsubscribe\\b"],
+        "ruby": ["def subscribe\\b", "def subscriptions\\b", "def unsubscribe\\b"],
+        "php": ["function subscribe\\b", "function subscriptions\\b", "function unsubscribe\\b"],
+        "java": ["\\bsubscribe\\s*\\(", "\\bsubscriptions\\s*\\(", "\\bunsubscribe\\s*\\("],
+        "dotnet": ["\\bSubscribeAsync\\b", "\\bSubscriptionsAsync\\b", "\\bUnsubscribeAsync\\b"],
+        "cpp": ["\\bsubscribe\\s*\\(", "\\bsubscriptions\\s*\\(", "\\bunsubscribe\\s*\\("]
+      },
+      "test_detect": {
+        "python": "/v1/subscriptions",
+        "typescript": "/v1/subscriptions",
+        "go": "/v1/subscriptions",
+        "rust": "/v1/subscriptions",
+        "ruby": "/v1/subscriptions",
+        "php": "/v1/subscriptions",
+        "java": "/v1/subscriptions",
+        "dotnet": "/v1/subscriptions",
+        "cpp": "/v1/subscriptions"
+      }
+    },
+    {
+      "id": "poll_loop",
+      "title": "batch().result() poll loop — submit, poll with backoff, surface terminal state (#179)",
+      "why": "The biggest boilerplate win: the client owns the poll loop so the caller does not.",
+      "detect": {
+        "python": ["def batch\\b", "def result\\b", "def poll_once\\b"],
+        "typescript": ["\\bbatch\\s*\\(", "\\bresult\\s*\\(", "\\bpollOnce\\s*\\("],
+        "go": ["func \\(bw \\*Batchwatch\\) Batch\\b", "func \\(j \\*BatchJob\\) Result\\b", "func \\(j \\*BatchJob\\) PollOnce\\b"],
+        "rust": ["pub fn batch\\b", "pub fn result\\b", "pub fn poll_once\\b"],
+        "ruby": ["def batch\\b", "def result\\b", "def poll_once\\b"],
+        "php": ["function batch\\b", "function result\\b", "function pollOnce\\b"],
+        "java": ["BatchJob batch\\s*\\(", "\\bresult\\s*\\(", "\\bpollOnce\\s*\\("],
+        "dotnet": ["BatchJob Batch\\s*\\(", "\\bResultAsync\\b", "\\bPollOnce\\b"],
+        "cpp": ["BatchJob\\s+batch\\s*\\(", "\\bresult\\s*\\(", "poll_once\\s*\\("]
+      },
+      "test_detect": {
+        "python": "poll_count|poll_once|PollState",
+        "typescript": "pollCount|pollOnce|PollState",
+        "go": "PollCount|PollOnce|PollState",
+        "rust": "poll_count|poll_once|PollState",
+        "ruby": "poll_count|poll_once|PollState",
+        "php": "pollCount|pollOnce|PollState",
+        "java": "pollCount|pollOnce|PollState",
+        "dotnet": "PollCount|PollOnce|PollState",
+        "cpp": "poll_count|poll_once|PollState"
+      }
+    },
+    {
+      "id": "deadline_guard",
+      "title": "deadline guard — shift to the sync fallback when the deadline is reached (#178)",
+      "why": "The single most differentiating thing the client does — the product's promise made executable.",
+      "detect": {
+        "python": "on_deadline",
+        "typescript": "onDeadline",
+        "go": "OnDeadline",
+        "rust": "on_deadline",
+        "ruby": "on_deadline",
+        "php": "onDeadline",
+        "java": "onDeadline",
+        "dotnet": "OnDeadline",
+        "cpp": "on_deadline"
+      },
+      "test_detect": {
+        "python": "on_deadline|fell_back|fellBack",
+        "typescript": "onDeadline|fellBack",
+        "go": "OnDeadline|FellBack",
+        "rust": "on_deadline|fell_back",
+        "ruby": "on_deadline|fell_back",
+        "php": "onDeadline|fellBack",
+        "java": "onDeadline|fellBack",
+        "dotnet": "OnDeadline|FellBack",
+        "cpp": "on_deadline|fell_back"
+      }
+    },
+    {
+      "id": "partial_completion",
+      "title": "split() into landed/failed/expired + retry_failed() by custom_id (#180)",
+      "why": "A real batch is not binary; this is where silent per-request data loss lives.",
+      "detect": {
+        "python": ["def split\\b", "def retry_failed\\b"],
+        "typescript": ["\\bsplit\\s*\\(", "\\bretryFailed\\s*\\("],
+        "go": ["func \\(j \\*BatchJob\\) Split\\b", "func \\(j \\*BatchJob\\) RetryFailed\\b"],
+        "rust": ["pub fn split\\b", "pub fn retry_failed\\b"],
+        "ruby": ["def split\\b", "def retry_failed\\b"],
+        "php": ["function split\\b", "function retryFailed\\b"],
+        "java": ["\\bsplit\\s*\\(", "\\bretryFailed\\s*\\("],
+        "dotnet": ["\\bSplit\\s*\\(", "\\bRetryFailed\\s*\\("],
+        "cpp": ["\\bsplit\\s*\\(", "retry_failed\\s*\\("]
+      },
+      "test_detect": {
+        "python": "custom_id|landed|expired_ids",
+        "typescript": "custom_id|customId|landed|expiredIds",
+        "go": "custom_id|CustomID|Landed|ExpiredIDs",
+        "rust": "custom_id|landed|expired_ids",
+        "ruby": "custom_id|landed|expired_ids",
+        "php": "custom_id|customId|landed|expiredIds",
+        "java": "custom_id|customId|landed|expiredIds",
+        "dotnet": "custom_id|CustomId|Landed|ExpiredIds",
+        "cpp": "custom_id|landed|expired_ids"
+      }
+    }
+  ],
+
+  "exemptions": {
+    "//": "Keyed capability_id -> language -> reason. A capability with an exemption for a language is treated as satisfied for that language, and the reason is printed. There are currently NO exemptions: C++ carries the full surface with a blocking (sleep-based) poll loop, which the card confirmed is feasible for a standard-library-only client. This block is kept (empty) as the documented home for any future recorded exemption."
+  }
+}

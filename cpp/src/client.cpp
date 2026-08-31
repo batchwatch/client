@@ -370,6 +370,121 @@ std::size_t Batchwatch::flush_spool(double timeout_s) {
     return sent;
 }
 
+void Batchwatch::require_key(const char* action) const {
+    if (token_.empty()) {
+        throw BatchwatchAuthError(
+            std::string("batchwatch: ") + action +
+            " requires a key - set Options::token(...) or $BATCHWATCH_TOKEN");
+    }
+}
+
+json::Value Batchwatch::my_calls(long after, long limit) {
+    require_key("my_calls");
+    std::string q = "/v1/calls/mine";
+    // Build the query only from the params that were actually given: 0 is the
+    // "unset" sentinel for both, so neither is forced onto the wire.
+    char sep = '?';
+    if (after > 0) {
+        q += sep;
+        q += "after=" + std::to_string(after);
+        sep = '&';
+    }
+    if (limit > 0) {
+        q += sep;
+        q += "limit=" + std::to_string(limit);
+        sep = '&';
+    }
+    bool ok = false;
+    return call(q, "GET", nullptr, 0.0, ok);
+}
+
+json::Value Batchwatch::key_status() {
+    require_key("key_status");
+    bool ok = false;
+    return call("/v1/keys/current", "GET", nullptr, 0.0, ok);
+}
+
+// ---------------------------------------------------------------- subscription
+
+json::Value Batchwatch::subscribe(const std::string& channel,
+                                  const std::string& target,
+                                  const SubscribeOpts& opts) {
+    require_key("subscribe");
+    // The body is built ONLY from the fields that are set - an unset
+    // secret/providers/models/min_severity is simply not sent, exactly like the
+    // Python client, which builds the body only from the non-None values.
+    json::Pairs body;
+    body.emplace_back("channel", json::Value::str(channel));
+    body.emplace_back("target", json::Value::str(target));
+    if (opts.secret_set_) {
+        body.emplace_back("secret", json::Value::str(opts.secret_));
+    }
+    if (opts.providers_set_) {
+        body.emplace_back("providers", json::Value::str(opts.providers_));
+    }
+    if (opts.models_set_) {
+        body.emplace_back("models", json::Value::str(opts.models_));
+    }
+    if (opts.min_severity_set_) {
+        body.emplace_back("min_severity", json::Value::str(opts.min_severity_));
+    }
+    json::Value body_v = json::Value::object(std::move(body));
+    bool ok = false;
+    return call("/v1/subscriptions", "POST", &body_v, 0.0, ok);
+}
+
+json::Value Batchwatch::subscriptions() {
+    require_key("subscriptions");
+    bool ok = false;
+    json::Value r = call("/v1/subscriptions", "GET", nullptr, 0.0, ok);
+    // The server wraps the list in {"subscriptions": [...]}; unwrap and return
+    // the array itself. Anything unexpected (no key, not an array) -> empty array,
+    // never the secret.
+    if (r.is_object()) {
+        const json::Value* subs = r.get("subscriptions");
+        if (subs && subs->is_array()) {
+            return *subs;
+        }
+    }
+    return json::Value::array(json::Array());
+}
+
+json::Value Batchwatch::unsubscribe(long sub_id) {
+    require_key("unsubscribe");
+    std::string path = "/v1/subscriptions/" + std::to_string(sub_id);
+    bool ok = false;
+    return call(path, "DELETE", nullptr, 0.0, ok);
+}
+
+// ------------------------------------------------------------------- job (#178)
+
+BatchJob Batchwatch::batch(const std::string& model, const BatchOpts& opts) {
+    return BatchJob(this, model, opts);
+}
+
+void Batchwatch::record_job_outcome(const std::string& model,
+                                    const std::string& provider,
+                                    bool acted_verdict, bool has_deadline,
+                                    double deadline_s) {
+    // A deadline fallback IS the server's run_sync case: "batching would have
+    // missed, so running synchronously was the right call". #101 already carries
+    // exactly that signal - acted_verdict + deadline_s attached to a completion.
+    // So we seed the same per-model advice slot should_batch writes and emit a
+    // completion through the SAME track() path - no second reporter, no new
+    // route. Percentiles are omitted, not invented as zero (rule #30): the guard
+    // did not quote a p90.
+    {
+        RecordedAdvice r;
+        r.acted_verdict = acted_verdict;
+        r.has_deadline = has_deadline;
+        r.deadline_s = deadline_s;
+        std::lock_guard<std::mutex> g(advice_lock_);
+        advice_[model] = r;
+    }
+    auto t = track(model, TrackOpts().provider(provider).mode("batch"));
+    t->done();
+}
+
 void Batchwatch::maybe_drain_spool() {
     if (!spool_) {
         return;

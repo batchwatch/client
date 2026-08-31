@@ -17,4 +17,6 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/src/functions.php';
 require_once __DIR__ . '/src/Spool.php';
+require_once __DIR__ . '/src/BatchJobError.php';
+require_once __DIR__ . '/src/BatchJob.php';
 require_once __DIR__ . '/src/Client.php';

@@ -15,6 +15,11 @@ $suites = [
     __DIR__ . '/test_spool.php',
     __DIR__ . '/test_verdict_accuracy.php',
     __DIR__ . '/test_idempotency.php',
+    __DIR__ . '/test_read_own.php',
+    __DIR__ . '/test_subscriptions.php',
+    __DIR__ . '/test_deadline_guard.php',
+    __DIR__ . '/test_poll_loop.php',
+    __DIR__ . '/test_partial_completion.php',
 ];
 
 $php = PHP_BINARY;

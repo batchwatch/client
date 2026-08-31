@@ -11,7 +11,7 @@
 namespace batchwatch {
 namespace fields {
 
-const char* const VERSION = "0.2.1";
+const char* const VERSION = "0.2.2";
 
 const char* const ALLOWED_FIELDS[16] = {
     "provider",   "model",         "mode",          "endpoint",

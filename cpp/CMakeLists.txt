@@ -15,7 +15,7 @@
 cmake_minimum_required(VERSION 3.14)
 
 project(batchwatch
-  VERSION 0.1.0
+  VERSION 0.2.2
   DESCRIPTION "Crowdsourced measurement of LLM batch-API queue time - C++ client"
   HOMEPAGE_URL "https://batchwatch.dev"
   LANGUAGES CXX)
@@ -48,6 +48,7 @@ add_library(batchwatch STATIC
   src/client.cpp
   src/fields.cpp
   src/http.cpp
+  src/job.cpp
   src/json.cpp
   src/spool.cpp)
 
@@ -76,10 +77,15 @@ if(BATCHWATCH_BUILD_TESTS)
   add_executable(batchwatch_tests
     tests/harness.cpp
     tests/run.cpp
+    tests/test_deadline_guard.cpp
     tests/test_fail_open.cpp
     tests/test_idempotency.cpp
     tests/test_no_content.cpp
+    tests/test_partial_completion.cpp
+    tests/test_poll_loop.cpp
+    tests/test_read_own.cpp
     tests/test_spool.cpp
+    tests/test_subscriptions.cpp
     tests/test_verdict_accuracy.cpp)
 
   # The test harness includes tests/harness.hpp by a bare name, exactly as the

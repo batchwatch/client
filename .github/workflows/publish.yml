@@ -252,6 +252,62 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
+  # ------------------------------------------------------------------- mcp
+  # The batchwatch MCP server (`batchwatch-mcp`) publishes to npm exactly like
+  # the TypeScript SDK: same NPM_TOKEN, same token gate, same idempotency
+  # discipline. It is a SECOND npm package (batchwatch-mcp, not batchwatch), so
+  # it needs its own job - one npm publish cannot push two packages. There is no
+  # build step: the server is plain ESM (`bin: batchwatch-mcp`, `files:
+  # [index.js, README.md, LICENSE]`), so we install its one dependency and
+  # publish the sources as-is. Skips cleanly without NPM_TOKEN.
+  #
+  # In the public batchwatch/client repo the MCP server sits at `mcp/`
+  # (root-relative), staged there by scripts/stage-public-clients.sh alongside
+  # the nine SDKs - so the working-directory is `mcp`, not `clients/mcp`.
+  #
+  # IDEMPOTENT (#169), same shape as the typescript job: GET
+  # /batchwatch-mcp/<ver> is 200 when the version is published and 404 when it
+  # is not. Skip green on 200; publish on 404; fail loudly on anything else.
+  mcp:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: gate
+    if: needs.gate.outputs.npm == 'true'
+    defaults:
+      run:
+        working-directory: mcp
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          registry-url: 'https://registry.npmjs.org'
+      - name: Already published? (npm)
+        id: check
+        run: |
+          name="$(node -p "require('./package.json').name")"
+          ver="$(node -p "require('./package.json').version")"
+          test -n "$name" && test -n "$ver" || { echo "could not read name/version from package.json"; exit 1; }
+          url="https://registry.npmjs.org/${name}/${ver}"
+          code="$(curl -sS -o /dev/null -w '%{http_code}' "$url")"
+          echo "GET $url -> $code"
+          case "$code" in
+            200) echo "already published ${name}@${ver} on npm, skipping"
+                 echo "published=true" >> "$GITHUB_OUTPUT" ;;
+            404) echo "${name}@${ver} not on npm yet - will publish"
+                 echo "published=false" >> "$GITHUB_OUTPUT" ;;
+            *)   echo "unexpected HTTP $code from the npm registry - cannot tell if the version exists; failing loudly rather than skipping or blindly publishing"
+                 exit 1 ;;
+          esac
+      - name: Install dependencies
+        if: steps.check.outputs.published != 'true'
+        run: npm install
+      - name: Publish to npm
+        if: steps.check.outputs.published != 'true'
+        run: npm publish --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
   # ---------------------------------------------------------------- rust
   # crates.io via token. `cargo publish` builds and verifies itself before
   # upload. Skips cleanly without CARGO_TOKEN.

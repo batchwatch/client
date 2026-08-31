@@ -23,7 +23,7 @@ if (\defined('Batchwatch\\VERSION')) {
     return;
 }
 
-const VERSION = '0.2.1';
+const VERSION = '0.2.2';
 
 // How often, at most, we try to flush the spool on our own.
 const SPOOL_INTERVAL_S = 60.0;

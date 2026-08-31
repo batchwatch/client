@@ -1,0 +1,44 @@
+{
+  "name": "batchwatch-mcp",
+  "version": "0.1.0",
+  "description": "MCP server for batchwatch — let an agent ASK 'should I batch this?' and get the real queue evidence, not a guess.",
+  "type": "module",
+  "author": "Andreas Graae",
+  "license": "MIT",
+  "homepage": "https://batchwatch.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/batchwatch/client.git",
+    "directory": "mcp"
+  },
+  "bin": {
+    "batchwatch-mcp": "index.js"
+  },
+  "files": [
+    "index.js",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "start": "node index.js",
+    "test": "node --test test/"
+  },
+  "keywords": [
+    "mcp",
+    "modelcontextprotocol",
+    "batchwatch",
+    "llm",
+    "batch",
+    "openai",
+    "anthropic"
+  ],
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.0"
+  }
+}

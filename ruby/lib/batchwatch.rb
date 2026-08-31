@@ -20,3 +20,4 @@
 #     end
 require_relative "batchwatch/spool"
 require_relative "batchwatch/client"
+require_relative "batchwatch/job"

@@ -13,17 +13,9 @@ stream contexts, so it runs on a bare PHP with no extra modules.
 
 ## Install
 
-On Packagist as `batchwatch/batchwatch`. A tagged release is on the way; until
-one is cut, either point Composer at the subdirectory, or `require` the
-bootstrap directly.
+    composer require batchwatch/batchwatch
 
-**With Composer** (from a `composer.json` that references this repo):
-
-```json
-{
-  "autoload": { "psr-4": { "Batchwatch\\": "clients/php/src/" }, "files": ["clients/php/src/functions.php"] }
-}
-```
+On [Packagist](https://packagist.org/packages/batchwatch/batchwatch).
 
 **Without Composer** — vendor the four files under `src/` and require the
 bootstrap; they have no third-party imports:
@@ -69,6 +61,122 @@ $bw->track('gpt-5.6-sol', inputTokens: 9720, blok: function ($t) use ($job) {
 Get a key with no email and no card:
 
     curl -X POST https://batchwatch.dev/v1/keys -d '{"label":"my pipeline"}'
+
+## The deadline guard — batch when you can, sync when you must
+
+Batch is half the price, but a queue that misses your deadline can take down a
+product. `$bw->batch(...)` gets you both: it runs your batch, watches the clock,
+and if the batch has not finished by your deadline it cancels it and runs your
+synchronous fallback instead — so your job always gets an answer, on time.
+
+```php
+$job = $bw->batch('gpt-5.6-sol', deadline: '15m',
+    onDeadline: fn () => $client->chat->completions->create(...));
+$job->submit(fn () => $client->batches->create(...));
+$result = $job->result();
+```
+
+You hand over two callables — the batch-create and the sync fallback — and the
+client runs them. It never sees or builds your provider payload; there is no
+field for it, exactly as with `track()`. If the batch finishes in time you get
+its result; if the deadline fires you get the fallback's result.
+
+Every fallback is a **measured prediction outcome**: "batching would have missed
+— running sync was right." It goes down the same accuracy path `shouldBatch()`
+already feeds, so the server can score how often the guard was needed. Nothing
+new leaves the machine.
+
+`deadline` speaks the same duration language as `shouldBatch`'s `maxWait` —
+`'15m'`, `'6h'`, `'30s'`, a bare number of seconds, or `null` for no guard. The
+defaults duck-type the OpenAI / Anthropic batch shape; a different provider
+passes `poll` / `cancel` / `resultOf` callables in the `options:` array.
+
+Because the job path IS your job (not telemetry), a **misuse throws a loud
+`BatchJobError`** rather than silently no-op: `result()` before `submit()`, a
+fired deadline with no `onDeadline`, or a second `submit()` on the same job.
+
+### The poll loop is ours, not yours
+
+`result()` owns the wait so you do not write the same sleep/backoff loop
+everyone else does. It polls with **exponential backoff and jitter**, never
+faster than a **rate-limit floor** (a naive one-second loop against a 24-hour
+job is 86,400 requests and an angry provider) and never slower than a ceiling.
+The **first** interval is informed by the model's own **measured p50** — no
+reason to poll every five seconds against a model whose median queue time is
+forty minutes — and reading that p50 **fails open**: if batchwatch is
+unreachable, polling simply continues on the fixed fallback schedule.
+
+The 24-hour **expiry is a distinct terminal state**, never silently a timeout:
+`$job->expired()` is `true` when the batch hit the cutoff, so you can tell "the
+queue was slow" from "the batch failed".
+
+Tune the cadence through the `options:` array; the defaults are sane
+(`pollBase` / `pollFloor` / `pollCeiling` / `pollBackoff` / `pollJitter` /
+`useP50Cadence`):
+
+```php
+$job = $bw->batch('gpt-5.6-sol', deadline: '6h',
+    onDeadline: fn () => $client->chat->completions->create(...),
+    options: ['pollBase' => 30, 'pollFloor' => 5, 'pollCeiling' => 900]);
+$job->submit(fn () => $client->batches->create(...));
+$result = $job->result();
+```
+
+Driving a worker loop yourself instead of blocking? Step the same state machine
+one poll at a time:
+
+```php
+$state = $job->pollOnce();          // PollState::RUNNING / DONE / EXPIRED / FAILED
+if ($state === PollState::RUNNING) {
+    usleep((int) ($job->nextInterval() * 1_000_000));  // backoff + jitter, already applied
+}
+```
+
+### Partial completion — landed, failed, expired
+
+A batch of 20,000 requests is not binary: some land, some fail per-request, and
+some never return before the 24-hour expiry. `$job->split()` separates the
+three, mapped back to your own objects **by `custom_id`** (never by index —
+provider ordering is not guaranteed):
+
+```php
+$result = $job->split(results: $downloadedLines, customIds: $everySubmittedId);
+$result->landed();     // count that came back clean
+$result->failed();     // count that failed per-request
+$result->expired();    // count still outstanding at the 24h cutoff
+$result->complete();   // true only if EVERYTHING landed — never a silent success
+$result->resultFor('my-request-42');   // your object for one id, mapped correctly
+
+// retry only what failed — idempotent, so a second call submits nothing new
+$child = $job->retryFailed(fn (array $failedIds) => $client->batches->create(...));
+```
+
+An expired job is reported to batchwatch as `status="expired"`, which is
+recorded but kept out of the percentiles (only `completed` rows count) — so a
+slow queue neither pollutes p90 nor loses the "the queue was slow" signal.
+
+## Subscribe to outcome alerts
+
+Get a webhook or Slack ping when the queue degrades. Subscriptions are bound to
+your key, so — like `myCalls()` — they **require a token and do not fail open**:
+without one they throw `BatchwatchAuthError` rather than silently pretend you
+subscribed.
+
+```php
+$bw = new Client(token: 'bw_...');
+
+// webhook: omit the secret and the server mints one, returned ONCE — read it here
+$sub = $bw->subscribe('webhook', 'https://example.com/hook',
+    providers: 'openai', minSeverity: 'severe');
+echo $sub['secret'], "\n";   // configure your receiver with this now; it never comes again
+
+$bw->subscriptions();        // this key's active subscriptions (never the secret)
+$bw->unsubscribe($sub['id']);  // revoke one of your own by numeric id
+```
+
+`channel` is `'webhook'` or `'slack'`, `target` an https-URL; `providers` /
+`models` are comma-strings (or omit = all) and `minSeverity` is `'degraded'` or
+`'severe'`. A Slack subscription never carries a secret.
 
 ## It fails open, always
 
@@ -139,6 +247,40 @@ back labelled as a ceiling.
 Passing `outputTokens: 0` really does send `0`: zero is a measurement, absence
 is not.
 
+## Read back your own calls and key status
+
+Two read routes, both keyed to your own token. They are the readback for
+`track()`: there is no route to a single call by id, so `myCalls()` is how you
+confirm a measurement landed after `track()` / `flushSpool()`.
+
+```php
+$bw = new Client(token: 'bw_...');
+
+// everything THIS key has contributed, newest page first
+$mine = $bw->myCalls();
+echo $mine['count'], " calls\n";
+foreach ($mine['calls'] as $call) {
+    echo $call['model'], ' ', $call['status'], ' ', $call['duration_s'], "\n";
+}
+// $mine['next'] is a ready-made relative URL for the next page (or null on the
+// last). Pagination is keyed on started_server, never an offset, so a row
+// arriving mid-walk cannot make you skip anything - follow "next" or pass
+// after=<unix seconds> until it is null.
+$mine = $bw->myCalls(after: 1787666964, limit: 100);
+
+// this key's tier, whether you are contributing, and your quota
+$status = $bw->keyStatus();
+echo $status['tier'], ' ', $status['quota']['calls_left'], "\n";
+```
+
+Both **require a key** and, unlike the measurement path, do **not** fail open —
+with no token there is nothing to read, so they throw `BatchwatchAuthError`
+rather than return an empty answer that reads like "no contributions". The
+server's row comes back verbatim, keys and all. `myCalls`'s `after` (unix
+seconds; only rows whose `started_server` is strictly greater) and `limit`
+(clamped server-side to 1–1000, default 500) are both optional and sent only
+when given.
+
 ## Spooling
 
 When a measurement cannot be delivered, the completed record is appended to a
@@ -198,6 +340,20 @@ in CI.
   - `$t->done(?int $outputTokens = null, string $status = 'completed', ?int $ttfbMs = null): void`
   - `$t->failed(string $status = 'failed'): void`
   - `$t->started(?int $inputTokens = null): void` — when the count is only known after submission
+- `batch(string $model, int|float|string|null $deadline = null, ?callable $onDeadline = null, string $provider = 'openai', array $options = []): BatchJob` — the deadline-guarded, self-polling job
+  - `$job->submit(callable $create): mixed` — run the caller's batch-create callable, remember the handle
+  - `$job->result(): mixed` — block, polling with backoff + jitter, or fall back to `onDeadline()` at the deadline
+  - `$job->pollOnce(): string` — one non-blocking step for a worker loop (`PollState::RUNNING`/`DONE`/`EXPIRED`/`FAILED`); `$job->nextInterval()` is the seconds to sleep before the next
+  - `$job->fellBack()` — `true` once the guard has fired; `$job->expired()` — `true` if the batch hit the 24h expiry; `$job->getPollCount()` — polls made
+  - `$job->split(?array $results = null, ?array $customIds = null): BatchResult` — split landed / failed / expired, mapped by `custom_id`
+  - `$job->retryFailed(callable $resubmit, ?BatchResult $result = null): ?BatchJob` — resubmit only the failed subset, idempotently
+  - poll cadence and provider-shape overrides go in `$options`: `pollBase` / `pollFloor` / `pollCeiling` / `pollBackoff` / `pollJitter` / `useP50Cadence`, and `poll` / `cancel` / `resultOf` / `succeeded` / `expired`; `clock` / `sleep` / `rng` are test seams
+  - a misuse throws `BatchJobError` (never a silent no-op): result-before-submit, deadline-with-no-`onDeadline`, double-submit
+- `subscribe(string $channel, string $target, ?string $secret = null, ?string $providers = null, ?string $models = null, ?string $minSeverity = null): ?array` — subscribe to outcome alerts (`POST /v1/subscriptions`); requires a key, does not fail open
+- `subscriptions(): array` — this key's active subscriptions (`GET /v1/subscriptions`), the list unwrapped; requires a key
+- `unsubscribe(int $subId): ?array` — revoke one of your own subscriptions (`DELETE /v1/subscriptions/{id}`); requires a key
+- `myCalls(?int $after = null, ?int $limit = null): ?array` — this key's own contributions (`GET /v1/calls/mine`); the readback for `track()`, follows `next`/`after` for pagination; requires a key, does not fail open
+- `keyStatus(): ?array` — this key's tier / contribution status / quota (`GET /v1/keys/current`); requires a key, does not fail open
 - `flush(float $timeout = 5.0): bool` — parity no-op in PHP (always `true`; there is no background work to await)
 - `flushSpool(?float $timeout = null): int` — send what is on disk, returns accepted
 
@@ -207,13 +363,15 @@ in CI.
     # or a single suite:
     php tests/test_fail_open.php
 
-28 tests, no network beyond loopback. They start real HTTP servers on
+79 tests, no network beyond loopback. They start real HTTP servers on
 ephemeral ports (raw `stream_socket_server`, port 0, in a forked child via
 `pcntl_fork`) rather than stubbing the stream layer: the thing under test is
 network behaviour, so the network should be in the test. The allowlist and
 fail-open tests carry positive controls, so a client that sent nothing at all
 would fail them rather than pass, and the concurrency test spawns 40 forked
-writers so the `flock` guard is exercised for real.
+writers so the `flock` guard is exercised for real. The poll-loop tests inject a
+fake clock, sleep and rng, so the backoff schedule is pinned exactly with no
+real sleeps.
 
 The runner and the fake-server harness use `pcntl`/`posix` — that is a **test**
 requirement only. The client itself uses neither.

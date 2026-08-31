@@ -8,6 +8,7 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -51,7 +52,7 @@ import java.util.function.Consumer;
 public final class Client {
 
     /**
-     * The twelve field names that may leave the machine (the same list as all
+     * The sixteen field names that may leave the machine (the same list as all
      * the other clients). Public, so a test - or a curious user - can point at
      * the exact barrier.
      */
@@ -520,6 +521,261 @@ public final class Client {
             t.done();
         }
         return t;
+    }
+
+    // ------------------------------------------------------- read your own key
+
+    /**
+     * The measurements THIS key has contributed, newest page first. Requires a
+     * key.
+     *
+     * <p>{@code GET /v1/calls/mine} returns everything the service holds that
+     * came from your key - the only readback there is: there is no route to a
+     * single call by id, and none to anyone else's rows. Use it to verify a
+     * measurement landed after {@link #track(String, Integer)} /
+     * {@link #flushSpool()}.
+     *
+     * <p>Returns the server's row verbatim: {@code {"label", "count", "next",
+     * "calls": [...], "note"}}. {@code next} is a ready-made relative URL for
+     * the following page ({@code null} on the last), keyed on
+     * {@code started_server} so a walk cannot skip a row that arrives mid-walk.
+     *
+     * <p>Like the subscription routes this does NOT fail open: the route is
+     * per-key, so without one we raise {@link BatchwatchAuthError} rather than
+     * pretend.
+     *
+     * @param after unix seconds; only rows whose {@code started_server} is
+     *     strictly greater come back. Null for the first page.
+     * @param limit rows per page, clamped server-side to 1-1000 (default 500).
+     *     Null to leave it off the query.
+     */
+    public Map<String, Object> myCalls(Long after, Integer limit) {
+        requireKey("myCalls");
+        StringBuilder q = new StringBuilder();
+        if (after != null) {
+            q.append(q.length() == 0 ? "" : "&").append("after=").append(after.longValue());
+        }
+        if (limit != null) {
+            q.append(q.length() == 0 ? "" : "&").append("limit=").append(limit.intValue());
+        }
+        String path = (q.length() == 0) ? "/v1/calls/mine" : "/v1/calls/mine?" + q;
+        return call(path, "GET", null, null);
+    }
+
+    /** myCalls for the first page, no {@code after}/{@code limit} filter. */
+    public Map<String, Object> myCalls() {
+        return myCalls(null, null);
+    }
+
+    /**
+     * THIS key's tier, contribution status and quota. Requires a key.
+     *
+     * <p>{@code GET /v1/keys/current} returns the row verbatim: {@code {"label",
+     * "tier", "contributing", "recent_measurements", "required", "window_days",
+     * "delayed_by_s", "live", "quota": {...}}}. {@code tier} is the effective
+     * tier derived from your measurements ({@code free} / {@code contributor};
+     * only {@code paid} is operator-assigned), and {@code quota} reports the
+     * calls window for the gated routes.
+     *
+     * <p>Like {@link #myCalls()} this does NOT fail open: without a key there is
+     * no key to describe, so we raise {@link BatchwatchAuthError}.
+     */
+    public Map<String, Object> keyStatus() {
+        requireKey("keyStatus");
+        return call("/v1/keys/current", "GET", null, null);
+    }
+
+    // ---------------------------------------------------------- subscription
+
+    /**
+     * Subscribe to outcome alerts for THIS key. Returns the created row.
+     *
+     * <p>{@code channel} is {@code "webhook"} or {@code "slack"}, {@code target}
+     * an https URL. {@code secret} applies only to webhook: leave it out and the
+     * server makes one itself and returns the plaintext ONCE in {@code secret} -
+     * read it off the result and configure your receiver, it never comes back.
+     * {@code providers}/{@code models} are comma-separated strings (omit = all),
+     * {@code minSeverity} is {@code "degraded"} or {@code "severe"} (sent as
+     * {@code min_severity}). Only the fields you set leave the machine.
+     *
+     * <p>Unlike the measurement path, this one does NOT fail open: subscribing is
+     * an explicit action against a per-key route, so without a key we raise
+     * {@link BatchwatchAuthError} rather than silently pretend.
+     */
+    public Map<String, Object> subscribe(SubscribeOptions opts) {
+        requireKey("subscribe");
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("channel", opts.channel);
+        body.put("target", opts.target);
+        if (opts.secret != null) {
+            body.put("secret", opts.secret);
+        }
+        if (opts.providers != null) {
+            body.put("providers", opts.providers);
+        }
+        if (opts.models != null) {
+            body.put("models", opts.models);
+        }
+        if (opts.minSeverity != null) {
+            body.put("min_severity", opts.minSeverity);
+        }
+        return call("/v1/subscriptions", "POST", body, null);
+    }
+
+    /** subscribe with just a channel and target; the rest default to "all". */
+    public Map<String, Object> subscribe(String channel, String target) {
+        return subscribe(new SubscribeOptions(channel, target));
+    }
+
+    /**
+     * Named-style arguments for {@link #subscribe(SubscribeOptions)}. Fluent -
+     * chain them together. Only {@code channel} and {@code target} are required;
+     * a field left unset is not sent (so the server reads it as "all").
+     */
+    public static final class SubscribeOptions {
+        private final String channel;
+        private final String target;
+        private String secret;
+        private String providers;
+        private String models;
+        private String minSeverity;
+
+        public SubscribeOptions(String channel, String target) {
+            this.channel = channel;
+            this.target = target;
+        }
+
+        public SubscribeOptions secret(String v) {
+            this.secret = v;
+            return this;
+        }
+
+        public SubscribeOptions providers(String v) {
+            this.providers = v;
+            return this;
+        }
+
+        public SubscribeOptions models(String v) {
+            this.models = v;
+            return this;
+        }
+
+        public SubscribeOptions minSeverity(String v) {
+            this.minSeverity = v;
+            return this;
+        }
+    }
+
+    /**
+     * THIS key's active subscriptions, as a list. Never the secret.
+     *
+     * <p>{@code GET /v1/subscriptions} wraps the list in
+     * {@code {"subscriptions": [...]}}; this unwraps it and hands back the list.
+     * Like {@link #subscribe} it requires a key and does not fail open.
+     */
+    @SuppressWarnings("unchecked")
+    public List<Object> subscriptions() {
+        requireKey("subscriptions");
+        Map<String, Object> r = call("/v1/subscriptions", "GET", null, null);
+        Object subs = (r == null) ? null : r.get("subscriptions");
+        return (subs instanceof List<?>) ? (List<Object>) subs : new ArrayList<>();
+    }
+
+    /**
+     * Revoke one of your OWN subscriptions by numeric id. Returns the response.
+     *
+     * <p>{@code DELETE /v1/subscriptions/{id}}. Like {@link #subscribe} it
+     * requires a key and does not fail open.
+     */
+    public Map<String, Object> unsubscribe(long subId) {
+        requireKey("unsubscribe");
+        return call("/v1/subscriptions/" + subId, "DELETE", null, null);
+    }
+
+    /**
+     * A high-level batch job: deadline guard (#178), poll loop (#179), partial
+     * completion (#180).
+     *
+     * <p>The epic's promise: <em>we take the callable, never the payload.</em>
+     * You give us the two callables - the batch-create and the synchronous
+     * fallback - and we run them, watch the deadline, poll the batch, and hand
+     * back a result. We never see or construct the provider payload, exactly as
+     * with {@link #track}.
+     *
+     * <pre>{@code
+     * BatchJob job = bw.batch("gpt-5.6-sol", "15m",
+     *         () -> client.chat().completions().create(...));   // on_deadline
+     * job.submit(() -> client.batches().create(...));
+     * Object result = job.result();
+     * }</pre>
+     *
+     * <p>If the batch finishes before the deadline you get its result; if the
+     * deadline arrives first we cancel the batch (best-effort), run
+     * {@code onDeadline} and return that instead. Every fallback is reported down
+     * the existing #101 accuracy path ({@code acted_verdict=false} on a
+     * completion) so the server can score the prediction; nothing new is sent.
+     *
+     * @param model the model name, as everywhere else in the client.
+     * @param deadline how long to wait before falling back - "15m", "6h", a bare
+     *     number of seconds, or {@code null} for no guard. Same duration language
+     *     as {@link #shouldBatch}'s {@code maxWait}.
+     * @param onDeadline zero-argument callable run when the deadline fires, whose
+     *     result becomes the job's result. Required only if a deadline can fire.
+     * @return a fresh {@link BatchJob}; configure its cadence via
+     *     {@link BatchJob.Options} and {@link #batch(BatchJob.Options)}.
+     */
+    public BatchJob batch(String model, String deadline, java.util.function.Supplier<Object> onDeadline) {
+        return new BatchJob(new BatchJob.Options(this, model)
+                .deadline(deadline).onDeadline(onDeadline));
+    }
+
+    /** batch with no deadline guard (polls until the batch is terminal). */
+    public BatchJob batch(String model) {
+        return new BatchJob(new BatchJob.Options(this, model));
+    }
+
+    /**
+     * Full setup for a batch job via {@link BatchJob.Options}: cadence, provider
+     * shape overrides, and the injectable clock/sleep/rng test seams.
+     */
+    public BatchJob batch(BatchJob.Options options) {
+        return new BatchJob(options);
+    }
+
+    /**
+     * Report a deadline-guard outcome down the existing #101 path.
+     *
+     * <p>The deadline guard is a {@link #shouldBatch}-style prediction carried
+     * out: when it falls back, the outcome is the server's {@code run_sync} case
+     * ("batching would have missed"). #101 already carries exactly that - a
+     * completion measurement bearing {@code acted_verdict} and {@code deadline_s},
+     * which the server judges against its own measured duration and rolls into
+     * {@code /v1/accuracy}. So we seed the same per-model advice slot
+     * {@link #shouldBatch} writes and emit a completion through the SAME
+     * {@link #track} path - no second reporter, no new route.
+     *
+     * <p>A completion in time carries {@code acted_verdict=true} (the batch held
+     * the deadline); a fallback carries {@code false}. Both sides are reported,
+     * which is what keeps the accuracy number honest. Percentiles are omitted,
+     * not invented as zero (rule #30): the guard did not quote a p90.
+     */
+    void recordJobOutcome(String model, String provider, boolean actedVerdict, Double deadlineS) {
+        adviceCache.put(model, new Advice(actedVerdict, deadlineS, null, null));
+        Tracking t = track(model, provider, "batch", 1, null, null);
+        t.done();
+    }
+
+    /**
+     * Raise clearly when there is no key. The read-your-own routes are per-key -
+     * with none there is no key to read, so we say so instead of a silent
+     * no-op.
+     */
+    private void requireKey(String action) {
+        if (token == null) {
+            throw new BatchwatchAuthError(
+                    "batchwatch: " + action + " requires a key - set token=... or "
+                    + "$BATCHWATCH_TOKEN");
+        }
     }
 
     // --------------------------------------------------------------- spool

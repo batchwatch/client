@@ -47,6 +47,24 @@ use crate::spool::{Record, Spool};
 /// otherwise.
 pub type Logger = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// Raised when an action REQUIRES a key and none is set.
+///
+/// The measurement path fails open - with no key it degrades silently, because
+/// a missing telemetry call must never stand in the way of the user's job. But
+/// a subscription is an EXPLICIT action against an authorized route: here a
+/// silent no-op would be a lie - the user thinks he subscribed, and did not. So
+/// we say it out loud instead. Mirror of Python's `BatchwatchAuthError`.
+#[derive(Debug, Clone)]
+pub struct BatchwatchAuthError(pub String);
+
+impl std::fmt::Display for BatchwatchAuthError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for BatchwatchAuthError {}
+
 /// Setup for a [`Batchwatch`] client. Build with `Options::default()` and chain
 /// the fields on - Rust has no named arguments, so a small builder gives the
 /// same readability as Python's keyword arguments.
@@ -379,6 +397,69 @@ impl Batchwatch {
         }
     }
 
+    /// The measurements THIS key has contributed, or `None` if we cannot say.
+    ///
+    /// `GET /v1/calls/mine` is the only readback there is: no route serves a
+    /// single call by id, and none serves anyone else's rows. Use it to confirm
+    /// a measurement landed after `track()`/`measure()` or a spool flush. The
+    /// row comes back verbatim - `{ "label", "count", "next", "calls": [...],
+    /// "note" }` - with no key renamed. `next` is a ready-made relative URL for
+    /// the following page (`null` on the last), keyed on `started_server` so a
+    /// walk cannot skip a row that arrives mid-walk.
+    ///
+    /// `after` (unix seconds) returns only rows with `started_server` strictly
+    /// greater; pass `0` for the first page. `limit` is clamped server-side to
+    /// 1-1000 (default 500); pass `0` to leave it to the server.
+    ///
+    /// The route is per-key. Without a token there is nothing to read, so - like
+    /// every other read here - we log and return `None` rather than call.
+    pub fn my_calls(&self, after: u64, limit: u32) -> Option<Value> {
+        if self.token.is_none() {
+            (self.logger)("batchwatch my_calls: requires a key - none set");
+            return None;
+        }
+        let mut q = String::from("/v1/calls/mine");
+        let mut sep = '?';
+        if after > 0 {
+            q.push_str(&format!("{}after={}", sep, after));
+            sep = '&';
+        }
+        if limit > 0 {
+            q.push_str(&format!("{}limit={}", sep, limit));
+        }
+        match self.call(&q, "GET", None, None, None) {
+            Ok(r) => r,
+            Err(e) => {
+                (self.logger)(&format!("batchwatch my_calls failed: {}", e));
+                None
+            }
+        }
+    }
+
+    /// THIS key's tier, contribution status and quota, or `None` if we cannot say.
+    ///
+    /// `GET /v1/keys/current` returns the row verbatim - `{ "label", "tier",
+    /// "contributing", "recent_measurements", "required", "window_days",
+    /// "delayed_by_s", "live", "quota": { ... } }`. `tier` is the effective tier
+    /// derived from your measurements (`free`/`contributor`; only `paid` is
+    /// operator-assigned).
+    ///
+    /// The route is per-key. Without a token there is no key to describe, so -
+    /// like every other read here - we log and return `None` rather than call.
+    pub fn key_status(&self) -> Option<Value> {
+        if self.token.is_none() {
+            (self.logger)("batchwatch key_status: requires a key - none set");
+            return None;
+        }
+        match self.call("/v1/keys/current", "GET", None, None, None) {
+            Ok(r) => r,
+            Err(e) => {
+                (self.logger)(&format!("batchwatch key_status failed: {}", e));
+                None
+            }
+        }
+    }
+
     /// true/false. On any doubt you get your own default (`a.fallback`) back.
     ///
     /// We never guess on the caller's behalf: if we cannot answer, the caller
@@ -425,6 +506,135 @@ impl Batchwatch {
         guard.get(model).cloned()
     }
 
+    /// Report a deadline-guard outcome down the existing #101 path.
+    ///
+    /// The deadline guard is a should_batch-style prediction carried out: when it
+    /// falls back, the outcome is the server's `run_sync` case ("batching would
+    /// have missed"). #101 already carries exactly that - a completion
+    /// measurement bearing `acted_verdict` and `deadline_s`, which the server
+    /// judges against its own measured duration. So we seed the same per-model
+    /// advice slot `should_batch` writes and emit a completion through the SAME
+    /// `track()` path - no second reporter, no new route.
+    ///
+    /// A completion in time carries `acted_verdict=true` (the batch held the
+    /// deadline); a fallback carries `false`. Both sides are reported, which is
+    /// what keeps the accuracy number honest. Percentiles are omitted, not
+    /// invented as zero (rule #30): the guard did not quote a p90.
+    pub(crate) fn record_job_outcome(
+        self: &Arc<Self>,
+        model: &str,
+        provider: &str,
+        acted_verdict: bool,
+        deadline_s: Option<f64>,
+    ) {
+        {
+            let mut guard = self.last_advice.lock().unwrap_or_else(|e| e.into_inner());
+            guard.insert(
+                model.to_string(),
+                AdviceRecord {
+                    acted_verdict,
+                    deadline_s,
+                    quoted_p50_s: None,
+                    quoted_p90_s: None,
+                },
+            );
+        }
+        let t = self.track(model, TrackOpts::default().provider(provider).mode("batch"));
+        t.done(DoneOpts::default());
+    }
+
+    // -------------------------------------------------------- subscription
+
+    /// Subscribe to outcome alerts for THIS key. Returns the created row.
+    ///
+    /// `channel` is `"webhook"` or `"slack"`, `target` an https-URL. Configure
+    /// the optional bits with a [`Subscribe`] builder: `secret` applies only to
+    /// webhook (omit it and the server makes one itself and returns the
+    /// plaintext ONCE in `secret` - read it here and configure your receiver, it
+    /// never comes again); `providers` / `models` are comma-strings (omit = all)
+    /// and `min_severity` is `"degraded"` or `"severe"`.
+    ///
+    /// Unlike the measurement path, this one does NOT fail open: subscribing is
+    /// an explicit action against an authorized route, so without a key we return
+    /// `Err(BatchwatchAuthError)` rather than silently pretend. A transport error
+    /// (batchwatch unreachable) also surfaces, so the caller knows the
+    /// subscription did not land.
+    pub fn subscribe(&self, opts: Subscribe) -> Result<Option<Value>, BatchwatchAuthError> {
+        self.require_key("subscribe")?;
+        let mut body: Vec<(String, Value)> = vec![
+            ("channel".to_string(), Value::Str(opts.channel)),
+            ("target".to_string(), Value::Str(opts.target)),
+        ];
+        for (name, value) in [
+            ("secret", opts.secret),
+            ("providers", opts.providers),
+            ("models", opts.models),
+            ("min_severity", opts.min_severity),
+        ] {
+            if let Some(v) = value {
+                body.push((name.to_string(), Value::Str(v)));
+            }
+        }
+        let payload = Value::Object(body);
+        match self.call("/v1/subscriptions", "POST", Some(&payload), None, None) {
+            Ok(r) => Ok(r),
+            Err(e) => {
+                (self.logger)(&format!("batchwatch subscribe failed: {}", e));
+                Ok(None)
+            }
+        }
+    }
+
+    /// THIS key's active subscriptions, as a list. Never the secret.
+    ///
+    /// Unwraps the server's `{"subscriptions": [...]}` and returns the list. Like
+    /// [`Batchwatch::subscribe`] this does NOT fail open on a missing key - it
+    /// returns `Err(BatchwatchAuthError)`. An unreachable server yields an empty
+    /// list.
+    pub fn subscriptions(&self) -> Result<Vec<Value>, BatchwatchAuthError> {
+        self.require_key("subscriptions")?;
+        match self.call("/v1/subscriptions", "GET", None, None, None) {
+            Ok(Some(r)) => Ok(r
+                .get("subscriptions")
+                .and_then(|v| v.as_array())
+                .map(|a| a.to_vec())
+                .unwrap_or_default()),
+            Ok(None) => Ok(Vec::new()),
+            Err(e) => {
+                (self.logger)(&format!("batchwatch subscriptions failed: {}", e));
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    /// Revoke one of your OWN subscriptions by numeric id. Returns the response.
+    ///
+    /// Like [`Batchwatch::subscribe`] this does NOT fail open on a missing key -
+    /// it returns `Err(BatchwatchAuthError)`.
+    pub fn unsubscribe(&self, sub_id: u64) -> Result<Option<Value>, BatchwatchAuthError> {
+        self.require_key("unsubscribe")?;
+        let path = format!("/v1/subscriptions/{}", sub_id);
+        match self.call(&path, "DELETE", None, None, None) {
+            Ok(r) => Ok(r),
+            Err(e) => {
+                (self.logger)(&format!("batchwatch unsubscribe failed: {}", e));
+                Ok(None)
+            }
+        }
+    }
+
+    /// Raise clearly if there is no key. The subscription routes are per-key -
+    /// without one there is no one to bind the subscription to.
+    fn require_key(&self, action: &str) -> Result<(), BatchwatchAuthError> {
+        if self.token.is_none() {
+            return Err(BatchwatchAuthError(format!(
+                "batchwatch: {} requires a key - set token=... or $BATCHWATCH_TOKEN",
+                action
+            )));
+        }
+        Ok(())
+    }
+
     // --------------------------------------------------------- measurement
 
     /// Measure one call. The submission happens in the background; returns
@@ -451,6 +661,44 @@ impl Batchwatch {
                 Err(e)
             }
         }
+    }
+
+    // ------------------------------------------------------------ job (#178)
+
+    /// A high-level batch job: deadline guard (#178) + poll loop (#179) +
+    /// partial completion (#180).
+    ///
+    /// The epic's promise: *we take the callable, never the payload*. You give us
+    /// the two callables - the batch-create and the synchronous fallback - and we
+    /// run them, watch the deadline, poll the batch, and hand back a result. We
+    /// never see or construct the provider payload, exactly as with `track()`.
+    ///
+    /// ```no_run
+    /// use batchwatch::{Batchwatch, Options, BatchOpts, BatchJobError};
+    /// let bw = Batchwatch::new(Options::default().token("bw_..."));
+    /// let mut job = bw.batch("gpt-5.6-sol", BatchOpts::default().deadline("15m")
+    ///     .on_deadline(|| Ok(run_sync())));
+    /// job.submit::<_, BatchJobError>(|| Ok(create_batch())).unwrap();
+    /// let result = job.result().unwrap();
+    /// # fn run_sync() -> batchwatch::Handle { unimplemented!() }
+    /// # fn create_batch() -> batchwatch::Handle { unimplemented!() }
+    /// ```
+    ///
+    /// If the batch finishes before the deadline you get its result; if the
+    /// deadline arrives first we cancel the batch (best-effort), run the fallback
+    /// and return that instead - so the caller's job always gets an answer, on
+    /// time. Every fallback is reported down the existing #101 accuracy path
+    /// (`acted_verdict=false` on a completion); nothing new is sent. See
+    /// [`crate::job::BatchJob`] for the full contract.
+    pub fn batch<H, R>(
+        self: &Arc<Self>,
+        model: &str,
+        opts: crate::job::BatchOpts<H, R>,
+    ) -> crate::job::BatchJob<H, R>
+    where
+        H: crate::job::BatchHandle + Clone + Into<R>,
+    {
+        crate::job::BatchJob::new(Arc::clone(self), model, opts)
     }
 
     // ---------------------------------------------------------------- spool
@@ -600,6 +848,55 @@ impl Advice {
     /// Default `false` = "run it synchronously".
     pub fn fallback(mut self, v: bool) -> Self {
         self.fallback = v;
+        self
+    }
+}
+
+/// Setup for [`Batchwatch::subscribe`]. `channel` and `target` are required;
+/// build with `Subscribe::new(channel, target)` and chain the rest on. A field
+/// left `None` is not sent - the body carries only what you set.
+#[derive(Clone)]
+pub struct Subscribe {
+    channel: String,
+    target: String,
+    secret: Option<String>,
+    providers: Option<String>,
+    models: Option<String>,
+    min_severity: Option<String>,
+}
+
+impl Subscribe {
+    /// A new subscription. `channel` is `"webhook"` or `"slack"`, `target` the
+    /// https-URL to deliver to.
+    pub fn new(channel: impl Into<String>, target: impl Into<String>) -> Self {
+        Subscribe {
+            channel: channel.into(),
+            target: target.into(),
+            secret: None,
+            providers: None,
+            models: None,
+            min_severity: None,
+        }
+    }
+    /// The webhook signing secret. Omit it and the server makes one and returns
+    /// the plaintext ONCE in the reply's `secret`. Ignored for slack.
+    pub fn secret(mut self, v: impl Into<String>) -> Self {
+        self.secret = Some(v.into());
+        self
+    }
+    /// Comma-string of providers to alert on (omit = all).
+    pub fn providers(mut self, v: impl Into<String>) -> Self {
+        self.providers = Some(v.into());
+        self
+    }
+    /// Comma-string of models to alert on (omit = all).
+    pub fn models(mut self, v: impl Into<String>) -> Self {
+        self.models = Some(v.into());
+        self
+    }
+    /// `"degraded"` or `"severe"` - the floor severity to alert on.
+    pub fn min_severity(mut self, v: impl Into<String>) -> Self {
+        self.min_severity = Some(v.into());
         self
     }
 }

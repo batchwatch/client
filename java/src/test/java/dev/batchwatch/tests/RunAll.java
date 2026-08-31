@@ -21,7 +21,10 @@ public final class RunAll {
                 TestNoContent.suite(),
                 TestSpool.suite(),
                 TestVerdictAccuracy.suite(),
-                TestIdempotency.suite());
+                TestIdempotency.suite(),
+                TestReadOwn.suite(),
+                TestSubscriptions.suite(),
+                TestBatchJob.suite());
 
         int failed = 0;
         int passed = 0;

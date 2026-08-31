@@ -50,11 +50,14 @@ namespace Batchwatch;
 // and PSR-4 (which only autoloads classes) does not leave them undefined.
 // require_once is idempotent - composer may have loaded it already.
 require_once __DIR__ . '/functions.php';
-// HttpError and Tracking live in their own files (clean PSR-4), but we load
-// them here too, so bootstrap.php without composer still works. require_once is
-// idempotent.
+// HttpError, BatchwatchAuthError and Tracking live in their own files (clean
+// PSR-4), but we load them here too, so bootstrap.php without composer still
+// works. require_once is idempotent.
 require_once __DIR__ . '/HttpError.php';
+require_once __DIR__ . '/BatchwatchAuthError.php';
 require_once __DIR__ . '/Tracking.php';
+require_once __DIR__ . '/BatchJobError.php';
+require_once __DIR__ . '/BatchJob.php';
 
 /**
  * The client. Every submission is non-blocking for the caller's LOGIC (no
@@ -435,6 +438,75 @@ final class Client
         return $this->advice[$model] ?? null;
     }
 
+    // --------------------------------------------------------- subscription
+
+    /**
+     * Subscribe to outcome alerts for THIS key. Returns the created row.
+     *
+     * $channel is "webhook" or "slack", $target an https-URL. $secret applies
+     * only to webhook: if you omit it, the server makes one itself and returns
+     * the plaintext ONCE in "secret" - read it here and configure your receiver,
+     * it never comes again. $providers and $models are comma-strings (or omit =
+     * all), $minSeverity is "degraded" or "severe".
+     *
+     * Unlike the measurement path, this one does NOT fail open: subscribing is
+     * an explicit action against an authorized route, so without a key we throw
+     * BatchwatchAuthError rather than silently pretend.
+     *
+     * @return array<string,mixed>|null
+     */
+    public function subscribe(
+        string $channel,
+        string $target,
+        ?string $secret = null,
+        ?string $providers = null,
+        ?string $models = null,
+        ?string $minSeverity = null,
+    ): ?array {
+        $this->requireKey('subscribe');
+        $body = ['channel' => $channel, 'target' => $target];
+        foreach ([
+            'secret' => $secret,
+            'providers' => $providers,
+            'models' => $models,
+            'min_severity' => $minSeverity,
+        ] as $name => $value) {
+            if ($value !== null) {
+                $body[$name] = $value;
+            }
+        }
+        return $this->request('/v1/subscriptions', 'POST', $body);
+    }
+
+    /**
+     * THIS key's active subscriptions, as a list. Never the secret.
+     *
+     * Unwraps the server's {"subscriptions": [...]} envelope and returns the
+     * list itself. Requires a key; does not fail open.
+     *
+     * @return list<array<string,mixed>>
+     */
+    public function subscriptions(): array
+    {
+        $this->requireKey('subscriptions');
+        $r = $this->request('/v1/subscriptions');
+        $subs = ($r ?? [])['subscriptions'] ?? [];
+        return is_array($subs) ? array_values($subs) : [];
+    }
+
+    /**
+     * Revoke one of your OWN subscriptions by numeric id. Returns the response.
+     *
+     * Requires a key; does not fail open.
+     *
+     * @return array<string,mixed>|null
+     */
+    public function unsubscribe(int $subId): ?array
+    {
+        $this->requireKey('unsubscribe');
+        return $this->request('/v1/subscriptions/' . $subId, 'DELETE');
+    }
+
     // ---------------------------------------------------------- measurement
 
     /**
@@ -473,6 +545,154 @@ final class Client
             $t->done();
         }
         return $t;
+    }
+
+    // ------------------------------------------------------------ job (#178)
+
+    /**
+     * A high-level batch job: deadline guard (#178) + poll loop (#179) +
+     * partial completion (#180).
+     *
+     * The epic's promise: *we take the callable, never the payload*. You give us
+     * the two callables - the batch-create and the synchronous fallback - and we
+     * run them, watch the deadline, poll the batch, and hand back a result. We
+     * never see or construct the provider payload, exactly as with track().
+     *
+     *     $job = $bw->batch('gpt-5.6-sol', deadline: '15m',
+     *                       onDeadline: fn () => $client->chat->completions->create(...));
+     *     $job->submit(fn () => $client->batches->create(...));
+     *     $result = $job->result();
+     *
+     * If the batch finishes before $deadline you get its result. If the deadline
+     * arrives first we cancel the batch (best-effort), run $onDeadline and return
+     * that instead - so the caller's job always gets an answer, on time. Every
+     * fallback is reported down the existing #101 accuracy path
+     * (acted_verdict=false + deadline_s via track()) so the server can score the
+     * prediction; nothing new is sent.
+     *
+     * $options carries the poll-cadence and provider-shape overrides that Python
+     * takes as keyword args: pollBase / pollFloor / pollCeiling / pollBackoff /
+     * pollJitter / useP50Cadence / pollInterval, the poll / cancel / resultOf /
+     * succeeded / expired duck-type callables, and the clock / sleep / rng seams
+     * for deterministic tests. See BatchJob.
+     *
+     * @param array<string,mixed> $options
+     */
+    public function batch(
+        string $model,
+        int|float|string|null $deadline = null,
+        ?callable $onDeadline = null,
+        string $provider = 'openai',
+        array $options = [],
+    ): BatchJob {
+        return new BatchJob($this, $model, $deadline, $onDeadline, $provider, $options);
+    }
+
+    /**
+     * Report a deadline-guard outcome down the existing #101 path.
+     *
+     * The deadline guard is a shouldBatch-style prediction carried out: when it
+     * falls back, the outcome is the server's run_sync case ("batching would have
+     * missed"). #101 already carries exactly that - a completion measurement
+     * bearing acted_verdict and deadline_s, which the server judges against its
+     * own measured duration and rolls into /v1/accuracy. So we seed the same
+     * per-model advice slot shouldBatch writes and emit a completion through the
+     * SAME track() path - no second reporter, no new route.
+     *
+     * A completion in time carries acted_verdict=true (the batch held the
+     * deadline); a fallback carries false. Both sides are reported, which is what
+     * keeps the accuracy number honest. Percentiles are omitted, not invented as
+     * zero (rule #30): the guard did not quote a p90.
+     */
+    public function recordJobOutcome(string $model, string $provider, bool $actedVerdict, ?float $deadlineS): void
+    {
+        $this->advice[$model] = [
+            'acted_verdict' => $actedVerdict,
+            'deadline_s' => $deadlineS,
+            'quoted_p50_s' => null,
+            'quoted_p90_s' => null,
+        ];
+        $this->track($model, provider: $provider, mode: 'batch', block: function (Tracking $t): void {
+            $t->done();
+        });
+    }
+
+    // ----------------------------------------------------- read your own key
+
+    /**
+     * The measurements THIS key has contributed. Requires a key.
+     *
+     * GET /v1/calls/mine returns everything the service holds that came from
+     * your key - the only readback there is: there is no route to a single call
+     * by id, and none to anyone else's rows. Use it to verify a measurement
+     * landed after track() / flushSpool().
+     *
+     * Returns the server's row verbatim - {"label", "count", "next", "calls":
+     * [...], "note"} - keys and all. "next" is a ready-made relative URL for the
+     * following page ("null" on the last), keyed on started_server so a walk
+     * cannot skip a row that arrives mid-walk.
+     *
+     * @param int|null $after unix seconds; only rows whose started_server is
+     *                        strictly greater come back. Omit for the first page.
+     * @param int|null $limit rows per page, clamped server-side to 1-1000
+     *                        (default 500). Omit to take the default.
+     *
+     * Like the write paths this does NOT fail open: the route is per-key, so
+     * without one we throw BatchwatchAuthError rather than pretend.
+     *
+     * @return array<string,mixed>|null
+     */
+    public function myCalls(?int $after = null, ?int $limit = null): ?array
+    {
+        $this->requireKey('myCalls');
+        $q = [];
+        if ($after !== null) {
+            $q['after'] = $after;
+        }
+        if ($limit !== null) {
+            $q['limit'] = $limit;
+        }
+        $path = '/v1/calls/mine';
+        if (!empty($q)) {
+            $path .= '?' . http_build_query($q);
+        }
+        return $this->request($path);
+    }
+
+    /**
+     * THIS key's tier, contribution status and quota. Requires a key.
+     *
+     * GET /v1/keys/current returns the row verbatim - {"label", "tier",
+     * "contributing", "recent_measurements", "required", "window_days",
+     * "delayed_by_s", "live", "quota": {"calls_used", "calls_limit",
+     * "calls_left", "window"}}. "tier" is the effective tier derived from your
+     * measurements ("free" / "contributor"; only "paid" is operator-assigned),
+     * and "quota" reports the calls window for the gated routes.
+     *
+     * Like myCalls() this does NOT fail open: without a key there is no key to
+     * describe, so we throw BatchwatchAuthError.
+     *
+     * @return array<string,mixed>|null
+     */
+    public function keyStatus(): ?array
+    {
+        $this->requireKey('keyStatus');
+        return $this->request('/v1/keys/current');
+    }
+
+    /**
+     * Throw clearly when there is no key. These read routes are per-key -
+     * without one there is nothing to read, so a silent empty answer would read
+     * like "no contributions" and mislead the caller.
+     */
+    private function requireKey(string $action): void
+    {
+        if ($this->token === null) {
+            throw new BatchwatchAuthError(
+                "batchwatch: {$action} requires a key - set token: ... or "
+                . '$BATCHWATCH_TOKEN',
+            );
+        }
     }
 
     // --------------------------------------------------------------- spool

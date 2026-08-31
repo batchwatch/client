@@ -11,12 +11,10 @@ No dependencies. `fetch`, `node:fs`, and nothing else.
 
 ## Install
 
-Install straight from the repo:
+    npm install batchwatch
 
-    npm install github:batchwatch/client#main --workspace typescript
-
-or vendor `src/` — it is two files, and Node 22.18+/24 runs the `.ts`
-directly. An npm release is on the way.
+On [npm](https://www.npmjs.com/package/batchwatch). Or vendor `src/` — it is
+two files, and Node 22.18+/24 runs the `.ts` directly.
 
 ## Two lines
 
@@ -54,6 +52,101 @@ bw.track(...)` closes it at the end of the block.
 Get a key with no email and no card:
 
     curl -X POST https://batchwatch.dev/v1/keys -d '{"label":"my pipeline"}'
+
+## The deadline guard — batch when you can, sync when you must
+
+Batch is half the price, but a queue that misses your deadline can take down a
+product. `bw.batch(...)` gets you both: it runs your batch, watches the clock,
+and if the batch has not finished by your deadline it cancels it and runs your
+synchronous fallback instead — so your job always gets an answer, on time.
+
+```ts
+const job = bw.batch('gpt-5.6-sol', {
+  deadline: '15m',
+  onDeadline: () => openai.chat.completions.create(...),
+});
+await job.submit(() => openai.batches.create(...));
+const result = await job.result();
+```
+
+You hand over two callables — the batch-create and the sync fallback — and the
+client runs them. It never sees or builds your provider payload; there is no
+field for it, exactly as with `track()`. If the batch finishes in time you get
+its result; if the deadline fires you get the fallback's result.
+
+Every fallback is a **measured prediction outcome**: "batching would have missed
+— running sync was right." It goes down the same accuracy path `shouldBatch()`
+already feeds, so the server can score how often the guard was needed. Nothing
+new leaves the machine.
+
+`deadline` speaks the same duration language as `shouldBatch`'s `maxWait` —
+`'15m'`, `'6h'`, `'30s'`, a bare number of seconds, or `null` for no guard. The
+defaults duck-type the OpenAI / Anthropic batch shape; a different provider
+passes `poll` / `cancel` / `resultOf` callables.
+
+### The poll loop is ours, not yours
+
+`result()` owns the wait so you do not write the same sleep/backoff loop everyone
+else does. It polls with **exponential backoff and jitter**, never faster than a
+**rate-limit floor** (a naive one-second loop against a 24-hour job is 86,400
+requests and an angry provider) and never slower than a ceiling. The **first**
+interval is informed by the model's own **measured p50** — no reason to poll
+every five seconds against a model whose median queue time is forty minutes —
+and reading that p50 **fails open**: if batchwatch is unreachable, polling simply
+continues on the fixed fallback schedule.
+
+The 24-hour **expiry is a distinct terminal state**, never silently a timeout:
+`job.expired` is `true` when the batch hit the cutoff, so you can tell "the queue
+was slow" from "the batch failed".
+
+Tune the cadence if you need to; the defaults are sane:
+
+```ts
+const job = bw.batch('gpt-5.6-sol', {
+  deadline: '6h',
+  onDeadline: () => openai.chat.completions.create(...),
+  pollBase: 30, pollFloor: 5, pollCeiling: 900,
+});
+await job.submit(() => openai.batches.create(...));
+const result = await job.result();
+```
+
+Driving an async or worker loop yourself instead of awaiting `result()`? Step the
+same state machine one poll at a time:
+
+```ts
+import { PollState } from 'batchwatch';
+
+const state = await job.pollOnce();        // RUNNING / DONE / EXPIRED / FAILED
+if (state === PollState.RUNNING) {
+  await sleep(job.nextInterval * 1000);    // backoff + jitter, already applied
+}
+```
+
+### Partial completion — landed, failed, expired
+
+A batch of 20,000 requests is not binary: some land, some fail per-request, and
+some never return before the 24-hour expiry. `job.split()` separates the three,
+mapped back to your own objects **by `custom_id`** (never by index — provider
+ordering is not guaranteed):
+
+```ts
+const result = job.split(downloadedLines, everySubmittedId);
+result.landed;        // count that came back clean
+result.failed;        // count that failed per-request
+result.expired;       // count still outstanding at the 24h cutoff
+result.complete;      // true only if EVERYTHING landed — never a silent success
+result.resultFor('my-request-42');   // your object for one id, mapped correctly
+
+// retry only what failed — idempotent, so a second call submits nothing new
+const child = job.retryFailed((failedIds) => openai.batches.create(...));
+```
+
+An expired job is reported to batchwatch as `status="expired"`, which is
+recorded but kept out of the percentiles (only `completed` rows count) — so a
+slow queue neither pollutes p90 nor loses the "the queue was slow" signal. That
+measurement rule lives with the ingest contract on the server, under
+`/v1/calls/complete` → "Partial completion", not only here in the client.
 
 ## It fails open, always
 
@@ -100,6 +193,31 @@ labelled as a ceiling.
 
 Note that `done({ outputTokens: 0 })` really does send `0`: zero is a
 measurement, absence is not.
+
+## Reading back your own calls
+
+There is no per-id route: to see what the client actually sent, read your own
+contributions. Both calls REQUIRE a key and, unlike the measurement path, do
+NOT fail open — with no key they throw `BatchwatchAuthError` rather than
+silently returning nothing. The server's row comes back verbatim, keys and all.
+
+```ts
+const bw = new Batchwatch({ token: 'bw_...' });
+
+// The measurements THIS key has contributed, newest page first.
+const page = await bw.myCalls({ limit: 100 });
+for (const c of page.calls) console.log(c.model, c.duration_s, c.status);
+// page.next is a ready-made relative URL for the next page, or null on the last.
+
+// This key's tier, contribution status and quota.
+const me = await bw.keyStatus();
+console.log(me.tier, me.contributing, me.quota.calls_left);
+```
+
+`myCalls({ after, limit })` — the readback for `track()`. `after` is unix
+seconds (only rows whose `started_server` is strictly greater); `limit` is
+clamped server-side to 1–1000 (default 500). Both are optional and only sent
+when given. `keyStatus()` takes no arguments.
 
 ## Spooling
 
@@ -150,9 +268,11 @@ construction; run the suite under Deno to confirm it in your own toolchain.
     npm run typecheck
     npm run build      # emits dist/ with .d.ts
 
-25 tests, no network beyond loopback. They start real HTTP servers on
+84 tests, no network beyond loopback. They start real HTTP servers on
 ephemeral ports rather than stubbing `fetch`: the thing under test is network
-behaviour, so the network should be in the test.
+behaviour, so the network should be in the test. The poll-loop tests use an
+injected clock, sleep and rng, so the backoff schedule is pinned exactly with no
+real sleeps.
 
 ## Licence
 

@@ -119,6 +119,122 @@ Get a key with no email and no card:
 
     curl -X POST https://batchwatch.dev/v1/keys -d '{"label":"my pipeline"}'
 
+## The deadline guard — batch when you can, sync when you must
+
+Batch is half the price, but a queue that misses your deadline can take down a
+product. `bw->batch(...)` gets you both: it runs your batch, watches the clock,
+and if the batch has not finished by your deadline it cancels it and runs your
+synchronous fallback instead — so your job always gets an answer, on time.
+
+```cpp
+#include "batchwatch/client.hpp"
+using namespace batchwatch;
+
+auto job = bw->batch("gpt-5.6-sol",
+    BatchOpts().deadline("15m")
+        .on_deadline([&] { return run_synchronously(); }));   // Handle = json::Value
+job.submit([&] { return create_batch_job(); });               // your opaque handle
+Handle result = job.result();
+```
+
+You hand over two callables — the batch-create and the sync fallback — and the
+client runs them. It never sees or builds your provider payload; there is no
+field for it, exactly as with `track()`. If the batch finishes in time you get
+its result; if the deadline fires you get the fallback's result. Because C++ has
+no duck typing, the handle is a `json::Value` and the questions we ask of it are
+overridable `std::function` hooks — `poll` / `cancel` / `succeeded` / `expired` /
+`result_of` — each defaulting to reading a `status` string off the handle (the
+OpenAI / Anthropic batch shape). Pass your own for a provider whose handle looks
+different.
+
+Every fallback is a **measured prediction outcome**: "batching would have missed
+— running sync was right." It goes down the same accuracy path `should_batch()`
+already feeds, so the server can score how often the guard was needed. Nothing
+new leaves the machine.
+
+`deadline` speaks the same duration language as `should_batch`'s `max_wait` —
+`"15m"`, `"6h"`, `"30s"`, a bare number of seconds, or unset for no guard. The
+job path is the user's job, not telemetry, so a misuse is a **loud
+`BatchJobError`**, never a silent no-op: `result()` before `submit()`, a fired
+deadline with no `on_deadline`, or a second `submit()` all throw.
+
+### The poll loop is ours, not yours — and it BLOCKS by design
+
+`result()` owns the wait so you do not write the same sleep/backoff loop everyone
+else does. It polls with **exponential backoff and full jitter**, never faster
+than a **rate-limit floor** (a naive one-second loop against a 24-hour job is
+86,400 requests and an angry provider) and never slower than a ceiling. The
+**first** interval is informed by the model's own **measured p50** — no reason to
+poll every five seconds against a model whose median queue time is forty minutes
+— and reading that p50 **fails open**: if batchwatch is unreachable, polling
+simply continues on the fixed fallback schedule.
+
+**The poll loop is BLOCKING** — `result()` blocks the calling thread with
+`std::this_thread::sleep_for`. That is deliberate: the C++ standard library has
+no async runtime, so there is no `await` to hand back to, and a hidden worker
+thread would be a surprise. Anything async is out of scope; a blocking poll loop
+with sleep is what this is. If you drive your own loop instead of blocking a
+thread, step the same state machine one poll at a time — `poll_once()` never
+sleeps and never blocks:
+
+```cpp
+PollState state = job.poll_once();       // Running / Done / Expired / Failed
+if (state == PollState::Running) {
+    my_sleep(job.next_interval());       // backoff + jitter, already applied
+}
+```
+
+The 24-hour **expiry is a distinct terminal state**, never silently a timeout:
+`job.expired()` is `true` when the batch hit the cutoff, so you can tell "the
+queue was slow" from "the batch failed". Tune the cadence with
+`BatchOpts::poll_base` / `poll_floor` / `poll_ceiling` / `poll_backoff` /
+`poll_jitter` / `use_p50_cadence`; the defaults are sane. `clock` / `sleep` /
+`rng` are injectable seams for deterministic tests.
+
+### Partial completion — landed, failed, expired
+
+A batch of 20,000 requests is not binary: some land, some fail per-request, and
+some never return before the 24-hour expiry. `job.split()` separates the three,
+mapped back to your own objects **by `custom_id`** (never by index — provider
+ordering is not guaranteed):
+
+```cpp
+BatchResult res = job.split(downloaded_lines, every_submitted_id);
+res.landed();        // count that came back clean
+res.failed();        // count that failed per-request
+res.expired();       // count still outstanding at the 24h cutoff
+res.complete();      // true only if EVERYTHING landed — never a silent success
+res.result_for("my-request-42");   // your line for one id, mapped correctly
+
+// retry only what failed — idempotent, so a second call submits nothing new
+auto child = job.retry_failed(
+    [&](const std::vector<std::string>& failed) { return create_batch(failed); });
+```
+
+An expired job is reported to batchwatch as `status="expired"`, which is recorded
+but kept out of the percentiles (only `completed` rows count) — so a slow queue
+neither pollutes p90 nor loses the "the queue was slow" signal.
+
+## Outcome alerts — subscribe to what the queue is doing
+
+Subscribe this key to webhook or Slack alerts when a model's queue degrades. The
+routes are per-key, so — unlike the measurement path — they do **not** fail open:
+without a token they throw `BatchwatchAuthError` rather than silently pretend you
+subscribed.
+
+```cpp
+// webhook: omit the secret and the server mints one, returned ONCE in "secret"
+json::Value row = bw->subscribe("webhook", "https://example.com/hook",
+    SubscribeOpts().providers("openai").min_severity("severe"));
+// read row.get("secret") now — it never comes again
+
+json::Value subs = bw->subscriptions();   // this key's active subscriptions (array)
+bw->unsubscribe(5);                        // revoke one of your own by numeric id
+```
+
+Only the fields you set on `SubscribeOpts` reach the body; an unset
+`secret` / `providers` / `models` / `min_severity` is simply not sent.
+
 ## It fails open, always
 
 If batchwatch is down, slow, or broken, your job must not notice. That is the
@@ -143,10 +259,11 @@ against a socket that accepts but never answers.
 ## It never sends your content
 
 No prompts, no completions, no system prompts, no tool calls, no file names.
-The request body is built from a fixed allowlist of twelve fields — provider,
+The request body is built from a fixed allowlist of sixteen fields — provider,
 model, mode, endpoint, request count, token counts, timestamps, status,
-ttfb_ms, source — and everything else is dropped by `fields::strip` on the way
-out. There is no field to put text in.
+ttfb_ms, source, the advice echo (acted_verdict, deadline_s) and the two quoted
+percentiles (quoted_p50_s, quoted_p90_s) — and everything else is dropped by
+`fields::strip` on the way out. There is no field to put text in.
 
 `tests/test_no_content.cpp` asserts it on the bytes a real loopback HTTP
 server received, with a positive control so the test cannot pass by the client
@@ -194,6 +311,35 @@ they are most interesting.
   be flushed by another. Object-key order is preserved and slashes are not
   escaped, for that parity.
 
+## Read back your own key
+
+`track()` is fire-and-forget, and there is no route to a single call by id — so
+`my_calls()` is how you confirm a measurement landed, and `key_status()` tells
+you this key's tier and quota. Both are per-key reads (`GET /v1/calls/mine`,
+`GET /v1/keys/current`) that require a key and, unlike the measurement path, do
+**not** fail open: without a token they throw `BatchwatchAuthError` rather than
+pretend.
+
+```cpp
+#include "batchwatch/client.hpp"
+using namespace batchwatch;
+
+auto bw = Batchwatch::create(Options().token("bw_..."));
+
+// This key's own contributions, verbatim: {"label","count","next","calls":[...],"note"}.
+json::Value page = bw->my_calls();                 // first page (server default 500)
+json::Value some = bw->my_calls(1787666964, 100);  // after=unix-seconds, limit=100
+
+// This key's tier / contribution status / quota, verbatim.
+json::Value status = bw->key_status();
+```
+
+`my_calls(after, limit)` takes both params optionally: `0` (the default) means
+"unset", so only the params you pass reach the query. `after` is unix seconds
+(rows with `started_server` strictly greater); `limit` is clamped server-side to
+1–1000. Follow the reply's `next` URL for the following page (`null` on the
+last). The rows are returned exactly as the server sends them — no renaming.
+
 ## TLS — read this before pointing it at production
 
 There is **no TLS in the C++ standard library**, and the hard constraint on
@@ -236,21 +382,24 @@ or, with a single plain `g++` invocation and no Makefile:
     g++ -std=c++17 -pthread -Iinclude src/*.cpp tests/*.cpp -o build/run
     ./build/run
 
-25 tests, no network beyond loopback. They start real HTTP servers on
+85 tests, no network beyond loopback. They start real HTTP servers on
 ephemeral ports (a BSD socket `bind`ed to `127.0.0.1:0`) rather than stubbing
 the transport: the thing under test is network behaviour, so the network is in
 the test. A black-hole listener that accepts but never answers proves the
 timeout holds; a closed port proves the connection-refused path. The allowlist
 and fail-open tests carry positive controls, so a client that sent nothing at
-all would fail them rather than pass. The harness is a tiny in-tree runner
-(`tests/harness.hpp`, `tests/run.cpp`) — no gtest, no external test library.
+all would fail them rather than pass. The poll-loop tests inject a fake clock,
+sleep and rng, so the backoff schedule is pinned exactly with no real sleeps.
+The harness is a tiny in-tree runner (`tests/harness.hpp`, `tests/run.cpp`) — no
+gtest, no external test library.
 
 ## Layout
 
 ```
-include/batchwatch/   public headers (client, http, json, spool, fields)
+include/batchwatch/   public headers (client, http, json, spool, fields, job)
 src/                  implementation (one .cpp per header)
-tests/                loopback-server harness + fail-open / no-content / spool suites
+tests/                loopback-server harness + fail-open / no-content / spool /
+                      subscriptions / deadline-guard / poll-loop / partial-completion suites
 ```
 
 ## Requirements

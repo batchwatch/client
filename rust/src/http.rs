@@ -15,10 +15,47 @@
 //! proxy returns an error here, which the public methods then swallow
 //! (fail-open). For tests and for a local/proxied setup, `http://` is all you
 //! need. This WHOLE choice is documented in the README under "TLS".
+//!
+//! Fail-open used to mean fail-SILENT: an out-of-the-box `cargo add batchwatch`
+//! points at `https://batchwatch.dev`, every call errors here, and the caller
+//! sees nothing at all - no delivery, no signal, just a client that quietly
+//! measures nothing. That is the one place where silence is the wrong default:
+//! the caller has a misconfiguration they cannot see. So the FIRST time we are
+//! asked to speak `https` we print one line to stderr saying so and pointing at
+//! the fix, then carry on failing open exactly as before (no panic, no error
+//! raised to the caller). Once per process - see `warn_https_once`.
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::Once;
 use std::time::Duration;
+
+/// Emit the "std-only Rust cannot do TLS" diagnostic to stderr exactly once per
+/// process, however many `https` calls are attempted.
+///
+/// This is the one break in the client's otherwise-total silence, and it earns
+/// it: a caller who followed the quickstart with the default
+/// `https://batchwatch.dev` base URL is silently delivering nothing, and no
+/// other surface would ever tell them. We still fail open - this prints, it does
+/// not panic and it does not return the error to the caller - so a job in
+/// production is never taken down by it. The guard is a `Once`, so a busy
+/// pipeline making thousands of calls prints the line a single time.
+fn warn_https_once(url_scheme: &str) {
+    static WARNED: Once = Once::new();
+    WARNED.call_once(|| {
+        eprintln!(
+            "batchwatch: base URL uses {scheme}://, but this Rust client is \
+             standard-library-only and has no TLS. Measurements are being \
+             DROPPED (spooled if a token is set, otherwise lost) and reads \
+             return your fallback - all silently until now. Fix: point \
+             BATCHWATCH_URL (or Options::base_url) at an http:// endpoint - a \
+             local TLS-terminating proxy (nginx / Caddy / stunnel) in front of \
+             batchwatch.dev, or a plaintext ingress you control. See the \"TLS\" \
+             section of the Rust client README. This warning prints once.",
+            scheme = url_scheme
+        );
+    });
+}
 
 /// A minimal HTTP response: status code and raw body.
 pub struct Response {
@@ -102,8 +139,14 @@ pub fn request(
     let u = parse_url(url)?;
     if u.scheme != "http" {
         // TLS cannot be done std-only. We fail clearly; the calling fail-open
-        // method swallows the error (no measurement is lost - it is spooled).
-        // See README "TLS".
+        // method swallows the error (the measurement is spooled if a token is
+        // set, otherwise lost). See README "TLS".
+        //
+        // Fail-open must not mean fail-silent for a MISCONFIGURATION the caller
+        // cannot otherwise see: the default base URL is https, so an
+        // out-of-the-box client hits this on every call and delivers nothing.
+        // Say so once, loudly, on stderr - then fail open exactly as before.
+        warn_https_once(&u.scheme);
         return Err(HttpError(format!(
             "only http:// is supported without a TLS crate (got {})",
             u.scheme

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "batchwatch"
-version = "0.2.1"
+version = "0.2.2"
 description = "Client for batchwatch.dev - measure queue time on LLM batch APIs without ever blocking your job"
 readme = "README.md"
 license = { file = "LICENSE" }

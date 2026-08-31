@@ -59,7 +59,7 @@ class BatchwatchAuthError(RuntimeError):
     he subscribed, and did not. So we say it out loud instead.
     """
 
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 DEFAULT_URL = os.getenv("BATCHWATCH_URL", "https://batchwatch.dev")
 TIMEOUT_S = float(os.getenv("BATCHWATCH_TIMEOUT", "2.0"))
 
@@ -346,6 +346,56 @@ class Batchwatch:
             raise BatchwatchAuthError(
                 "batchwatch: %s requires a key - set token=... or "
                 "$BATCHWATCH_TOKEN" % action)
+
+    # ------------------------------------------------------- read your own key
+
+    def my_calls(self, after=None, limit=None):
+        """The measurements THIS key has contributed. Requires a key.
+
+        ``GET /v1/calls/mine`` returns everything the service holds that came
+        from your key - the only readback there is: there is no route to a
+        single call by id, and none to anyone else's rows. Use it to verify a
+        measurement landed after ``track()`` / ``flush_spool()``.
+
+        Returns the server's row verbatim: ``{"label", "count", "next",
+        "calls": [...], "note"}``. ``next`` is a ready-made relative URL for the
+        following page (``null`` on the last), keyed on ``started_server`` so a
+        walk cannot skip a row that arrives mid-walk.
+
+        Args:
+            after: unix seconds; only rows with ``started_server`` strictly
+                greater come back. Omit for the first page.
+            limit: rows per page, clamped server-side to 1-1000 (default 500).
+
+        Like ``subscribe()`` this does NOT fail open: the route is per-key, so
+        without one we raise ``BatchwatchAuthError`` rather than pretend.
+        """
+        self._require_key("my_calls")
+        q = {}
+        if after is not None:
+            q["after"] = int(after)
+        if limit is not None:
+            q["limit"] = int(limit)
+        path = "/v1/calls/mine"
+        if q:
+            path += "?" + urllib.parse.urlencode(q)
+        return self._call(path)
+
+    def key_status(self):
+        """THIS key's tier, contribution status and quota. Requires a key.
+
+        ``GET /v1/keys/current`` returns the row verbatim: ``{"label", "tier",
+        "contributing", "recent_measurements", "required", "window_days",
+        "delayed_by_s", "live", "quota": {...}}``. ``tier`` is the *effective*
+        tier derived from your measurements (``free`` / ``contributor``; only
+        ``paid`` is operator-assigned), and ``quota`` reports the calls window
+        for the gated routes.
+
+        Like ``subscribe()`` this does NOT fail open: without a key there is no
+        key to describe, so we raise ``BatchwatchAuthError``.
+        """
+        self._require_key("key_status")
+        return self._call("/v1/keys/current")
 
     # ------------------------------------------------------------ measurement
 

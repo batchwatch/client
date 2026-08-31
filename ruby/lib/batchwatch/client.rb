@@ -40,7 +40,7 @@ require "time"
 require_relative "spool"
 
 module Batchwatch
-  VERSION = "0.2.1"
+  VERSION = "0.2.2"
 
   # How often, at most, we try to drain the spool on our own.
   SPOOL_INTERVAL_S = 60.0
@@ -215,6 +215,16 @@ module Batchwatch
     end
   end
 
+  # Raised when an action REQUIRES a key and none is set.
+  #
+  # The measurement path fails open - with no key it degrades silently, because
+  # a missing telemetry call must never stand in the way of the caller's job.
+  # But reading your own contributions is an EXPLICIT action against a per-key
+  # route: here a silent empty answer would be a lie - the caller reads "no
+  # contributions" when in truth there was nothing to read. So we say it out
+  # loud instead.
+  class AuthError < StandardError; end
+
   # The client. Every submission is non-blocking and fails open.
   #
   # Args:
@@ -278,6 +288,7 @@ module Batchwatch
                   when "GET" then Net::HTTP::Get
                   when "POST" then Net::HTTP::Post
                   when "PATCH" then Net::HTTP::Patch
+                  when "DELETE" then Net::HTTP::Delete
                   else raise ArgumentError, "unknown method #{method}"
                   end
       req = req_class.new(uri)
@@ -417,6 +428,98 @@ module Batchwatch
       @advice_lock.synchronize { @advice[model] }
     end
 
+    # ---------------------------------------------------------- subscription
+
+    # Subscribe to outcome alerts for THIS key. Returns the row.
+    #
+    # +channel+ is "webhook" or "slack", +target+ an https URL. +secret+ applies
+    # only to webhook: if you omit it, the server makes one itself and returns
+    # the plaintext ONCE in +secret+ - read it here and configure your receiver,
+    # it never comes again. +providers+ and +models+ are comma-strings (or omit
+    # = all), +min_severity+ is "degraded" or "severe".
+    #
+    # Unlike the measurement path, this one does NOT fail open: subscribing is an
+    # explicit action against an authorized route, so without a key we raise
+    # AuthError rather than silently pretend.
+    def subscribe(channel, target, secret: nil, providers: nil, models: nil,
+                  min_severity: nil)
+      require_key("subscribe")
+      body = { "channel" => channel, "target" => target }
+      { "secret" => secret, "providers" => providers, "models" => models,
+        "min_severity" => min_severity }.each do |name, value|
+        body[name] = value unless value.nil?
+      end
+      call("/v1/subscriptions", method: "POST", body: body)
+    end
+
+    # THIS key's active subscriptions, as an array. Never the secret.
+    def subscriptions
+      require_key("subscriptions")
+      r = call("/v1/subscriptions")
+      (r || {}).fetch("subscriptions", [])
+    end
+
+    # Revoke one of your OWN subscriptions by numeric id. Returns the response.
+    def unsubscribe(sub_id)
+      require_key("unsubscribe")
+      call("/v1/subscriptions/#{sub_id}", method: "DELETE")
+    end
+
+    # --------------------------------------------------------------- job (#178)
+
+    # A high-level batch job: deadline guard (#178) + poll loop (#179) + partial
+    # completion (#180).
+    #
+    # The epic's promise: *we take the callable, never the payload*. You give us
+    # two callables - the batch-create and the synchronous fallback - and we run
+    # them, watch the deadline, poll the batch, and hand back a result. We never
+    # see or construct the provider payload, exactly as with track().
+    #
+    #     job = bw.batch("gpt-5.6-sol", deadline: "15m",
+    #                    on_deadline: -> { client.chat.completions.create(...) })
+    #     job.submit(-> { client.batches.create(...) })
+    #     result = job.result
+    #
+    # If the batch finishes before +deadline+ you get its result. If the deadline
+    # arrives first we cancel the batch (best-effort), run +on_deadline+ and
+    # return that instead - so the caller's job always gets an answer, on time.
+    # Every fallback is reported down the existing #101 accuracy path
+    # (acted_verdict=false on a completion) so the server can score the
+    # prediction; nothing new is sent.
+    #
+    # See Batchwatch::BatchJob for the full contract (poll cadence, poll_once,
+    # split, retry_failed, and the injectable clock/sleep/rng seams).
+    def batch(model, deadline: nil, on_deadline: nil, provider: "openai", **kw)
+      BatchJob.new(self, model, deadline: deadline, on_deadline: on_deadline,
+                              provider: provider, **kw)
+    end
+
+    # Report a deadline-guard outcome down the existing #101 path.
+    #
+    # The deadline guard is a should_batch-style prediction carried out: when it
+    # falls back, the outcome is the server's "run_sync" case ("batching would
+    # have missed"). #101 already carries exactly that - a completion measurement
+    # bearing acted_verdict and deadline_s, which the server judges against its
+    # own measured duration and rolls into /v1/accuracy. So we seed the same
+    # per-model advice slot should_batch writes and emit a completion through the
+    # SAME track() path - no second reporter, no new route.
+    #
+    # A completion in time carries acted_verdict=true (the batch held the
+    # deadline); a fallback carries false. Both sides are reported, which is what
+    # keeps the accuracy number honest. Percentiles are omitted, not invented as
+    # zero (rule #30): the guard did not quote a p90.
+    def record_job_outcome(model, provider, acted_verdict, deadline_s)
+      @advice_lock.synchronize do
+        @advice[model] = {
+          "acted_verdict" => acted_verdict,
+          "deadline_s" => deadline_s,
+          "quoted_p50_s" => nil,
+          "quoted_p90_s" => nil
+        }
+      end
+      track(model, provider: provider, mode: "batch") { |t| t.done }
+    end
+
     # ------------------------------------------------------------- measurement
 
     # Measure one call. The submission happens in the background.
@@ -445,6 +548,52 @@ module Batchwatch
       else
         t.done unless t.finished?
       end
+    end
+
+    # ------------------------------------------------------- read your own key
+
+    # The measurements THIS key has contributed. Requires a key.
+    #
+    # GET /v1/calls/mine returns everything the service holds that came from
+    # your key - the only readback there is: there is no route to a single call
+    # by id, and none to anyone else's rows. Use it to confirm a measurement
+    # landed after track() / flush_spool().
+    #
+    # Returns the server's row verbatim: {"label", "count", "next", "calls":
+    # [...], "note"}. +next+ is a ready-made URL for the following page (null on
+    # the last), keyed on started_server so a walk cannot skip a row that
+    # arrives mid-walk.
+    #
+    #   after: unix seconds; only rows with a later started_server come back.
+    #     Omit for the first page.
+    #   limit: rows per page, clamped server-side to 1-1000 (default 500).
+    #
+    # Unlike the measurement path this does NOT fail open: the route is per-key,
+    # so without one we raise AuthError rather than pretend.
+    def my_calls(after: nil, limit: nil)
+      require_key("my_calls")
+      q = {}
+      q["after"] = after.to_i unless after.nil?
+      q["limit"] = limit.to_i unless limit.nil?
+      path = "/v1/calls/mine"
+      path += "?#{URI.encode_www_form(q)}" unless q.empty?
+      call(path)
+    end
+
+    # THIS key's tier, contribution status and quota. Requires a key.
+    #
+    # GET /v1/keys/current returns the row verbatim: {"label", "tier",
+    # "contributing", "recent_measurements", "required", "window_days",
+    # "delayed_by_s", "live", "quota": {...}}. +tier+ is the effective tier
+    # derived from your measurements (free / contributor; only paid is
+    # operator-assigned), and +quota+ reports the calls window for the gated
+    # routes.
+    #
+    # Unlike the measurement path this does NOT fail open: without a key there
+    # is no key to describe, so we raise AuthError.
+    def key_status
+      require_key("key_status")
+      call("/v1/keys/current")
     end
 
     # --------------------------------------------------------------- spool
@@ -515,6 +664,17 @@ module Batchwatch
     end
 
     private
+
+    # Fail loudly if there is no key. The read routes are per-key - without one
+    # there is nothing to read, and a silent empty answer would be misread as
+    # "no contributions".
+    def require_key(action)
+      return if @token
+
+      raise AuthError,
+            "batchwatch: #{action} requires a key - set token: ... or " \
+            "$BATCHWATCH_TOKEN"
+    end
 
     def monotonic
       Process.clock_gettime(Process::CLOCK_MONOTONIC)

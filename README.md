@@ -6,15 +6,18 @@ lines.
 
 | Package | Language | Tests | State |
 |---|---|---|---|
-| [`python/`](python) | Python 3.8+ | 25, all passing | works; PyPI release on the way |
-| [`typescript/`](typescript) | TypeScript / JS, Node 20+ | 25, all passing | works; built and tested in CI; npm release on the way |
+| [`python/`](python) | Python 3.8+ | 96, all passing | works; PyPI release on the way |
+| [`typescript/`](typescript) | TypeScript / JS, Node 20+ | 84, all passing (built + tested in CI) | works; built and tested in CI; npm release on the way |
 | [`dotnet/`](dotnet) | C#, `net8.0` | built and tested in CI (xunit) | works; NuGet release on the way |
-| [`go/`](go) | Go 1.21+ | 25, all passing (incl. `-race`) | works; module-proxy release on the way |
-| [`ruby/`](ruby) | Ruby 3.0+ | 26, all passing (minitest) | works; RubyGems release on the way |
-| [`php/`](php) | PHP 8.2+ | 28, all passing | works; on Packagist, tagged release on the way |
-| [`java/`](java) | Java 17+ | 25, all passing | works; Maven Central release on the way |
-| [`rust/`](rust) | Rust 1.63+ | 28, all passing (`cargo test`) | works, std-only; http-only (see note); crates.io release on the way |
-| [`cpp/`](cpp) | C++17 (POSIX) | 25, all passing | works, stdlib+sockets only; source-only by design; http-only (see note) |
+| [`go/`](go) | Go 1.21+ | 83, all passing (incl. `-race`) | works; module-proxy release on the way |
+| [`ruby/`](ruby) | Ruby 3.0+ | 87, all passing (minitest) | works; RubyGems release on the way |
+| [`php/`](php) | PHP 8.2+ | all passing | works; on Packagist, tagged release on the way |
+| [`java/`](java) | Java 17+ | 88, all passing | works; Maven Central release on the way |
+| [`rust/`](rust) | Rust 1.63+ | 94, all passing (`cargo test`) | works, std-only; http-only (see note); crates.io release on the way |
+| [`cpp/`](cpp) | C++17 (POSIX) | 85, all passing | works, stdlib+sockets only; source-only by design; http-only (see note) |
+
+All nine expose the **same surface**, and a [conformance check](conformance) fails CI if
+any language falls behind — see [The same surface, in all nine](#the-same-surface-in-all-nine).
 
 `client/batchwatch.py` in the repo root is the original single-file client
 and is left untouched. `clients/python/` is the packaged version of it, plus
@@ -61,7 +64,42 @@ to a JSONL file and replayed later via `POST /v1/calls/complete`. Losing
 measurements when the network is bad means losing them exactly when they are
 most interesting.
 
+**It does the annoying parts.** Beyond the two-line advisory path, every client
+carries the same high-level surface so you never hand-roll it:
+
+- **The high-level batch job** — `batch(...)` hands the client the two callables
+  (batch-create + a synchronous fallback) and it owns the rest: a **deadline
+  guard** that shifts to the fallback when the wait runs long, a **poll loop**
+  with exponential backoff, jitter, a rate-limit floor and a first cadence
+  informed by the model's measured p50, and **partial-completion** handling that
+  splits a batch into landed / failed / expired mapped by `custom_id` (never by
+  index) with an idempotent retry of only the failed subset. We take the
+  callable, never the payload — the deadline fallback is reported down the same
+  accuracy path a completion uses, so nothing new is sent.
+- **Read your own contributions** — `my_calls()` and `key_status()`
+  (`GET /v1/calls/mine`, `/v1/keys/current`): the per-key readback for verifying
+  a measurement landed and checking your tier/quota.
+- **Subscribe to outage alerts** — `subscribe()` / `subscriptions()` /
+  `unsubscribe()` against `/v1/subscriptions`, the "own the outage moment"
+  channel.
+
+Unlike the measurement path, these last two do **not** fail open: they are
+explicit actions against a per-key route, so without a key they raise rather than
+silently pretend. The job path is the user's own job, so a misuse (a result
+before a submit, a deadline with no fallback) raises loudly too — only telemetry
+fails open.
+
 **No dependencies.** Standard library only, in all nine.
+
+## The same surface, in all nine
+
+Every client promises the same capabilities, and — since a feature can land in
+one language, its card be closed in good faith, and the other eight silently lag
+— [`conformance/`](conformance) is the check that stops that. `manifest.json`
+declares the promised surface; `check.py` greps each SDK's own source **and its
+own tests** (per language, never a loose cross-language match) and fails CI on
+any unexplained gap. Exemptions must be explicit and justified in the manifest.
+Run it with `python clients/conformance/check.py --list`.
 
 ## The spool format
 

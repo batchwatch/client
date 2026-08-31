@@ -41,6 +41,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -54,6 +55,17 @@ namespace batchwatch {
 
 // A debug logger. Called on every swallowed error; nothing is printed otherwise.
 using Logger = std::function<void(const std::string&)>;
+
+// The one error that leaves this module: raised when a key-only route is called
+// without a key. The measurement path fails open and never throws (see the two
+// rules at the top of this file); the per-key read routes below deliberately do
+// NOT - a route bound to your key has nothing to answer without one, so we say
+// so rather than silently pretend. This is the caller's own error to catch.
+class BatchwatchAuthError : public std::runtime_error {
+public:
+    explicit BatchwatchAuthError(const std::string& msg)
+        : std::runtime_error(msg) {}
+};
 
 // An optional token count: either a number or "unknown". C++17 has
 // std::optional, but we keep a small explicit type so the API is
@@ -192,6 +204,37 @@ private:
 };
 
 class Tracking;
+class BatchJob;
+struct BatchOpts;
+
+// Query for subscribe(). Build with `SubscribeOpts()` and chain the fields -
+// C++ has no keyword arguments, so a small builder gives the same readability as
+// Python's. Only the fields that are set reach the POST body: an unset
+// `secret`/`providers`/`models`/`min_severity` is simply not sent, exactly like
+// the Python client, which builds the body only from the non-None values.
+class SubscribeOpts {
+public:
+    SubscribeOpts() = default;
+    // `secret` applies only to webhook: omit it and the server mints one and
+    // returns the plaintext ONCE in the response's `secret`.
+    SubscribeOpts& secret(const std::string& v) { secret_ = v; secret_set_ = true; return *this; }
+    // Comma-strings, or omit for all.
+    SubscribeOpts& providers(const std::string& v) { providers_ = v; providers_set_ = true; return *this; }
+    SubscribeOpts& models(const std::string& v) { models_ = v; models_set_ = true; return *this; }
+    // "degraded" or "severe".
+    SubscribeOpts& min_severity(const std::string& v) { min_severity_ = v; min_severity_set_ = true; return *this; }
+
+private:
+    friend class Batchwatch;
+    std::string secret_;
+    bool secret_set_ = false;
+    std::string providers_;
+    bool providers_set_ = false;
+    std::string models_;
+    bool models_set_ = false;
+    std::string min_severity_;
+    bool min_severity_set_ = false;
+};
 
 // The advice we gave for a model, stored for the later completion (#101). A
 // missing deadline/percentile is `has_*=false` and is not attached (rule #30).
@@ -272,8 +315,92 @@ public:
     std::size_t flush_spool();
     std::size_t flush_spool(double timeout_s);
 
+    // The measurements THIS key has contributed. Requires a key.
+    //
+    // `GET /v1/calls/mine` is the only readback there is: there is no route to a
+    // single call by id, and none to anyone else's rows. Use it to verify a
+    // measurement landed after track() / flush_spool(). Returns the server's row
+    // verbatim: {"label","count","next","calls":[...],"note"}. `next` is a
+    // ready-made relative URL for the following page (null on the last), keyed on
+    // `started_server` so a walk cannot skip a row that arrives mid-walk.
+    //
+    // `after` is unix seconds: only rows with `started_server` strictly greater
+    // come back; 0 means "unset" (the first page). `limit` is rows per page,
+    // clamped server-side to 1-1000 (default 500); 0 means "unset". Only the
+    // set params reach the query.
+    //
+    // Unlike the measurement path this does NOT fail open: the route is per-key,
+    // so without one we throw BatchwatchAuthError rather than pretend.
+    json::Value my_calls(long after = 0, long limit = 0);
+
+    // THIS key's tier, contribution status and quota. Requires a key.
+    //
+    // `GET /v1/keys/current` returns the row verbatim: {"label","tier",
+    // "contributing","recent_measurements","required","window_days",
+    // "delayed_by_s","live","quota":{...}}. Like my_calls() this does NOT fail
+    // open: without a key there is no key to describe, so we throw
+    // BatchwatchAuthError.
+    json::Value key_status();
+
+    // ---------------------------------------------------------- subscription
+
+    // Subscribe to outcome alerts for THIS key. Returns the created row.
+    //
+    // `channel` is "webhook" or "slack", `target` an https-URL. On webhook, omit
+    // `SubscribeOpts::secret` and the server makes one itself and returns the
+    // plaintext ONCE in the reply's `secret` - read it here and configure your
+    // receiver, it never comes again. `providers`/`models` are comma-strings (or
+    // omit = all); `min_severity` is "degraded" or "severe". Only the fields you
+    // set reach the body.
+    //
+    // Unlike the measurement path, this does NOT fail open: subscribing is an
+    // explicit action against a per-key route, so without a key we throw
+    // BatchwatchAuthError rather than silently pretend.
+    json::Value subscribe(const std::string& channel, const std::string& target,
+                          const SubscribeOpts& opts = SubscribeOpts());
+
+    // THIS key's active subscriptions, as a JSON array. Never the secret. The
+    // server wraps them in {"subscriptions": [...]}; this unwraps and returns the
+    // array itself. Requires a key (throws BatchwatchAuthError without one).
+    json::Value subscriptions();
+
+    // Revoke one of your OWN subscriptions by numeric id. Returns the response.
+    // Requires a key (throws BatchwatchAuthError without one).
+    json::Value unsubscribe(long sub_id);
+
+    // ------------------------------------------------------------- job (#178)
+
+    // A high-level batch job: deadline guard (#178) + poll loop (#179) + partial
+    // completion (#180).
+    //
+    // The epic's promise: *we take the callable, never the payload*. You give the
+    // job the batch-create callable (via BatchJob::submit) and the synchronous
+    // fallback (BatchOpts::on_deadline), and it runs them, watches the deadline,
+    // polls the batch, and hands back a result. We never see or construct the
+    // provider payload, exactly as with track().
+    //
+    // The poll loop is BLOCKING by design (std::this_thread::sleep_for): C++ has
+    // no async runtime in std, so BatchJob::result() blocks the calling thread,
+    // exactly like the Python client's result(). For a caller driving its own
+    // loop, BatchJob::poll_once() steps the state machine one non-blocking step at
+    // a time.
+    //
+    // Returns a BatchJob by value; hold it and call submit() then result(). See
+    // job.hpp for the full contract and the cadence knobs on BatchOpts.
+    BatchJob batch(const std::string& model, const BatchOpts& opts);
+
 private:
     friend class Tracking;
+    friend class BatchJob;
+
+    // Report a deadline-guard outcome down the existing #101 accuracy path (used
+    // by BatchJob). Seeds the same per-model advice slot should_batch writes and
+    // emits a completion through the SAME track() path - no second reporter, no
+    // new route. `has_deadline`/`deadline_s` carry the guard's deadline; a
+    // completion in time carries acted_verdict=true, a fallback false.
+    void record_job_outcome(const std::string& model, const std::string& provider,
+                            bool acted_verdict, bool has_deadline,
+                            double deadline_s);
 
     Batchwatch() = default;
 
@@ -305,6 +432,10 @@ private:
     RecordedAdvice recall_advice(const std::string& model, bool& found);
 
     void log(const std::string& msg) const { if (logger_) logger_(msg); }
+
+    // Throw clearly if there is no key. The per-key read routes have nothing to
+    // answer without one, so they do not fail open - they raise.
+    void require_key(const char* action) const;
 
     std::string token_;
     std::string base_;
@@ -384,5 +515,11 @@ std::shared_ptr<Tracking> track(const std::string& model,
                                 const TrackOpts& opts = TrackOpts());
 
 }  // namespace batchwatch
+
+// The high-level batch job. Included AFTER Batchwatch is fully defined (job.hpp
+// only forward-declares Batchwatch), so a caller that includes client.hpp has
+// the complete BatchJob / BatchResult / BatchOpts types that bw->batch(...)
+// returns and uses - exactly as importing the Python client gives you bw.batch.
+#include "batchwatch/job.hpp"
 
 #endif  // BATCHWATCH_CLIENT_HPP

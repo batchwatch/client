@@ -44,6 +44,18 @@ public sealed class BatchwatchOptions
     public HttpMessageHandler? Handler { get; set; }
 }
 
+/// <summary>
+/// Thrown when a per-key route is called with no key. The measurement path
+/// fails open - a missing key there must never break the caller's job - but a
+/// read of your OWN calls or key is an EXPLICIT authorized action: a silent
+/// no-op would be a lie, so we say it out loud instead.
+/// </summary>
+public sealed class BatchwatchAuthError : Exception
+{
+    /// <summary>Create the error with a message naming the action that needs a key.</summary>
+    public BatchwatchAuthError(string message) : base(message) { }
+}
+
 /// <summary>The advice we gave for one model, kept for the later completion
 /// (#101).</summary>
 internal sealed record AdviceRecord(bool ActedVerdict, double? DeadlineS, double? QuotedP50S, double? QuotedP90S)
@@ -140,7 +152,7 @@ public sealed class BatchwatchClient : IDisposable
        one in the User-Agent, so a support question arrives with a version
        that was never released. Bump both, or better: make the csproj the
        only home the day someone is in this file with time to spare. */
-    public const string Version = "0.2.1";
+    public const string Version = "0.2.2";
 
     /* Field names that may leave the machine. Nothing else exists in the body.
      * NoContentTests pins the list.
@@ -528,6 +540,243 @@ public sealed class BatchwatchClient : IDisposable
             t.Done(status: "failed");
             throw;
         }
+    }
+
+    /* ------------------------------------------------------- read your own */
+
+    /// <summary>
+    /// The measurements THIS key has contributed. Requires a key.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <c>GET /v1/calls/mine</c> returns everything the service holds that came
+    /// from your key - the only readback there is: there is no route to a
+    /// single call by id, and none to anyone else's rows. Use it to verify a
+    /// measurement landed after <see cref="Track"/> / <see cref="FlushSpoolAsync"/>.
+    /// </para>
+    /// <para>
+    /// Returns the server's row verbatim: <c>{"label", "count", "next",
+    /// "calls": [...], "note"}</c>. <c>next</c> is a ready-made relative URL for
+    /// the following page (<c>null</c> on the last), keyed on
+    /// <c>started_server</c> so a walk cannot skip a row that arrives mid-walk.
+    /// </para>
+    /// <para>
+    /// Unlike the measurement path this does NOT fail open: the route is
+    /// per-key, so with no key we throw <see cref="BatchwatchAuthError"/> rather
+    /// than pretend.
+    /// </para>
+    /// </remarks>
+    /// <param name="after">
+    /// Unix seconds; only rows whose <c>started_server</c> is strictly greater
+    /// come back. Leave null for the first page.
+    /// </param>
+    /// <param name="limit">
+    /// Rows per page, clamped server-side to 1-1000 (default 500). Leave null
+    /// to take the server default.
+    /// </param>
+    public async Task<JsonDocument?> MyCallsAsync(long? after = null, int? limit = null)
+    {
+        RequireKey("MyCallsAsync");
+        var sb = new StringBuilder("/v1/calls/mine");
+        var sep = '?';
+        if (after.HasValue)
+        {
+            sb.Append(sep).Append("after=").Append(after.Value.ToString(CultureInfo.InvariantCulture));
+            sep = '&';
+        }
+        if (limit.HasValue)
+        {
+            sb.Append(sep).Append("limit=").Append(limit.Value.ToString(CultureInfo.InvariantCulture));
+        }
+        return await CallAsync(sb.ToString(), HttpMethod.Get).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// THIS key's tier, contribution status and quota. Requires a key.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <c>GET /v1/keys/current</c> returns the row verbatim: <c>{"label",
+    /// "tier", "contributing", "recent_measurements", "required", "window_days",
+    /// "delayed_by_s", "live", "quota": {...}}</c>, where <c>quota</c> is
+    /// <c>{"calls_used", "calls_limit", "calls_left", "window"}</c>. <c>tier</c>
+    /// is the <i>effective</i> tier derived from your measurements.
+    /// </para>
+    /// <para>
+    /// Like <see cref="MyCallsAsync"/> this does NOT fail open: with no key
+    /// there is no key to describe, so we throw <see cref="BatchwatchAuthError"/>.
+    /// </para>
+    /// </remarks>
+    public async Task<JsonDocument?> KeyStatusAsync()
+    {
+        RequireKey("KeyStatusAsync");
+        return await CallAsync("/v1/keys/current", HttpMethod.Get).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Throw clearly when there is no key. The read-own routes are per-key -
+    /// without one there is no one whose calls to read - so we reject before we
+    /// ever touch the network rather than failing open like the measurement
+    /// path.
+    /// </summary>
+    private void RequireKey(string action)
+    {
+        if (string.IsNullOrEmpty(Token))
+        {
+            throw new BatchwatchAuthError(
+                "batchwatch: " + action + " requires a key - set Token or $BATCHWATCH_TOKEN");
+        }
+    }
+
+    /* --------------------------------------------------------- subscription */
+
+    /// <summary>
+    /// Subscribe to outcome alerts for THIS key. Returns the created row.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <paramref name="channel"/> is "webhook" or "slack", <paramref name="target"/>
+    /// an https-URL. <paramref name="secret"/> applies only to webhook: if you omit
+    /// it, the server makes one itself and returns the plaintext ONCE in
+    /// <c>secret</c> - read it here and configure your receiver, it never comes
+    /// again. <paramref name="providers"/> and <paramref name="models"/> are
+    /// comma-strings (or omit = all); <paramref name="minSeverity"/> is "degraded"
+    /// or "severe". The body is built ONLY from the fields you actually pass.
+    /// </para>
+    /// <para>
+    /// Unlike the measurement path, this one does NOT fail open: subscribing is an
+    /// explicit action against an authorized route, so with no key we throw
+    /// <see cref="BatchwatchAuthError"/> rather than silently pretend - exactly
+    /// like <see cref="MyCallsAsync"/>.
+    /// </para>
+    /// </remarks>
+    public async Task<JsonDocument?> SubscribeAsync(string channel, string target,
+                                                    string? secret = null,
+                                                    string? providers = null,
+                                                    string? models = null,
+                                                    string? minSeverity = null)
+    {
+        RequireKey("SubscribeAsync");
+        var body = new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["channel"] = channel,
+            ["target"] = target,
+        };
+        if (secret is not null)
+        {
+            body["secret"] = secret;
+        }
+        if (providers is not null)
+        {
+            body["providers"] = providers;
+        }
+        if (models is not null)
+        {
+            body["models"] = models;
+        }
+        if (minSeverity is not null)
+        {
+            body["min_severity"] = minSeverity;
+        }
+        return await CallAsync("/v1/subscriptions", HttpMethod.Post,
+            JsonSerializer.Serialize(body, JsonOpts.Default)).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// THIS key's active subscriptions, as a list. Never the secret. Requires a
+    /// key; like <see cref="SubscribeAsync"/> it does NOT fail open.
+    /// </summary>
+    /// <remarks>
+    /// <c>GET /v1/subscriptions</c> returns <c>{"subscriptions": [...]}</c>; this
+    /// unwraps the envelope and returns the list itself. An empty or missing list
+    /// comes back as an empty array.
+    /// </remarks>
+    public async Task<List<JsonElement>> SubscriptionsAsync()
+    {
+        RequireKey("SubscriptionsAsync");
+        using var r = await CallAsync("/v1/subscriptions", HttpMethod.Get).ConfigureAwait(false);
+        var list = new List<JsonElement>();
+        if (r is not null
+            && r.RootElement.TryGetProperty("subscriptions", out var subs)
+            && subs.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in subs.EnumerateArray())
+            {
+                // Clone so the element survives the JsonDocument being disposed.
+                list.Add(item.Clone());
+            }
+        }
+        return list;
+    }
+
+    /// <summary>
+    /// Revoke one of your OWN subscriptions by numeric id. Returns the response.
+    /// Requires a key; like <see cref="SubscribeAsync"/> it does NOT fail open.
+    /// </summary>
+    public async Task<JsonDocument?> UnsubscribeAsync(long id)
+    {
+        RequireKey("UnsubscribeAsync");
+        return await CallAsync(
+            "/v1/subscriptions/" + id.ToString(CultureInfo.InvariantCulture),
+            HttpMethod.Delete).ConfigureAwait(false);
+    }
+
+    /* --------------------------------------------------------------- job */
+
+    /// <summary>
+    /// A high-level batch job: deadline guard (#178) + poll loop (#179) + partial
+    /// completion (#180).
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The epic's promise: <i>we take the callable, never the payload</i>. You give
+    /// us the two callables - the batch-create and the synchronous fallback - and
+    /// we run them, watch the deadline, poll the batch, and hand back a result. We
+    /// never see or construct the provider payload, exactly as with
+    /// <see cref="Track"/>.
+    /// </para>
+    /// <example>
+    /// <code>
+    /// var job = bw.Batch("gpt-5.6-sol", new BatchJobOptions
+    /// {
+    ///     Deadline = "15m",
+    ///     OnDeadline = () => openai.Chat.Completions.Create(...),
+    /// });
+    /// job.Submit(() => openai.Batches.Create(...));
+    /// var result = await job.ResultAsync();
+    /// </code>
+    /// </example>
+    /// <para>
+    /// If the batch finishes before the deadline you get its result. If the
+    /// deadline arrives first we cancel the batch (best-effort), run
+    /// <c>OnDeadline</c> and return that instead. Every fallback is reported down
+    /// the existing #101 accuracy path (<c>acted_verdict=false</c> on a completion)
+    /// so the server can score the prediction; nothing new is sent. See
+    /// <see cref="BatchJob"/> for the full contract.
+    /// </para>
+    /// </remarks>
+    public BatchJob Batch(string model, BatchJobOptions? options = null)
+        => new(this, model, options);
+
+    /// <summary>
+    /// Report a deadline-guard outcome down the existing #101 path.
+    /// </summary>
+    /// <remarks>
+    /// The deadline guard is a ShouldBatch-style prediction carried out: when it
+    /// falls back, the outcome is the server's run_sync case. #101 already carries
+    /// exactly that - a completion measurement bearing <c>acted_verdict</c> and
+    /// <c>deadline_s</c>. So we seed the same per-model advice slot ShouldBatch
+    /// writes and emit a completion through the SAME <see cref="Track"/> path - no
+    /// second reporter, no new route. A completion in time carries
+    /// <c>acted_verdict=true</c>; a fallback carries false. Percentiles are omitted,
+    /// not invented as zero (rule #30): the guard did not quote a p90.
+    /// </remarks>
+    internal void RecordJobOutcome(string model, string provider, bool actedVerdict,
+                                   double? deadlineS)
+    {
+        _advice[model] = new AdviceRecord(actedVerdict, deadlineS, null, null);
+        var t = Track(model, provider: provider, mode: "batch");
+        t.Done();
     }
 
     /* --------------------------------------------------------------- spool */

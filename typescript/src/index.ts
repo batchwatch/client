@@ -32,9 +32,11 @@
  */
 import { createHash } from 'node:crypto';
 
+import { BatchJob } from './job.ts';
+import type { BatchJobOptions } from './job.ts';
 import { MAX_BATCH, Spool } from './spool.ts';
 
-export const VERSION = '0.2.1';
+export const VERSION = '0.2.2';
 
 /* Field names that are allowed to leave the machine. Nothing else exists in
  * the body. The test/no-content.test.ts test pins the list down.
@@ -487,6 +489,46 @@ export class Batchwatch {
     return this._call('/v1/subscriptions/' + id, 'DELETE');
   }
 
+  /* --------------------------------------------------------- read own */
+
+  /**
+   * The caller's OWN contributed measurements, newest page first. Returns
+   * the server's row verbatim - `{ label, count, next, calls, note }`, with
+   * `next` a ready-made relative URL for the following page (or `null` on
+   * the last one) and each entry in `calls` a full measurement row.
+   *
+   * There is no per-id route: this is the readback for `track()` - the way
+   * to see what the client actually sent. `after` takes unix seconds and
+   * returns only rows whose `started_server` is strictly greater; `limit` is
+   * clamped server-side to 1-1000 (default 500). Both are omitted from the
+   * query string unless you pass them.
+   *
+   * Like the subscription routes this does NOT fail open: reading your own
+   * calls is an authed action, so with no key it rejects with
+   * `BatchwatchAuthError` rather than silently returning nothing.
+   */
+  async myCalls(opts: { after?: number; limit?: number } = {}): Promise<Reply | null> {
+    this.requireKey('myCalls');
+    const q = new URLSearchParams();
+    if (opts.after != null) q.set('after', String(opts.after));
+    if (opts.limit != null) q.set('limit', String(opts.limit));
+    const qs = q.toString();
+    return this._call('/v1/calls/mine' + (qs ? '?' + qs : ''));
+  }
+
+  /**
+   * THIS key's tier, contribution status and quota, as the server's row
+   * verbatim - `{ label, tier, contributing, recent_measurements, required,
+   * window_days, delayed_by_s, live, quota }`, where `quota` is
+   * `{ calls_used, calls_limit, calls_left, window }`.
+   *
+   * Does NOT fail open: with no key it rejects with `BatchwatchAuthError`.
+   */
+  async keyStatus(): Promise<Reply | null> {
+    this.requireKey('keyStatus');
+    return this._call('/v1/keys/current');
+  }
+
   /** Reject clearly when there is no key. The subscription routes are
    *  per-key - with none there is no key to bind the subscription to. */
   private requireKey(action: string): void {
@@ -531,6 +573,80 @@ export class Batchwatch {
       t.done({ status: 'failed' });
       throw e;
     }
+  }
+
+  /* --------------------------------------------------------------- job (#178) */
+
+  /**
+   * A high-level batch job: deadline guard (#178) + poll loop (#179) + partial
+   * completion (#180).
+   *
+   * The epic's promise: *we take the callable, never the payload*. You give us
+   * the two callables — the batch-create and the synchronous fallback — and we
+   * run them, watch the deadline, poll the batch, and hand back a result. We
+   * never see or construct the provider payload, exactly as with `track()`.
+   *
+   * ```ts
+   * const job = bw.batch('gpt-5.6-sol', {
+   *   deadline: '15m',
+   *   onDeadline: () => openai.chat.completions.create(...),
+   * });
+   * await job.submit(() => openai.batches.create(...));
+   * const result = await job.result();
+   * ```
+   *
+   * If the batch finishes before `deadline` you get its result. If the deadline
+   * arrives first we cancel the batch (best-effort), run `onDeadline` and return
+   * that instead — so the caller's job always gets an answer, on time. Every
+   * fallback is reported down the existing #101 accuracy path
+   * (`acted_verdict=false` on a completion) so the server can score the
+   * prediction; nothing new is sent.
+   *
+   * `result()` owns the poll loop (#179): exponential backoff with jitter, a
+   * rate-limit floor so it cannot hammer the provider, and a first cadence
+   * informed by the model's measured p50 (read fail-open — an unreachable
+   * batchwatch just polls on the fixed schedule). For an async / worker context,
+   * `job.pollOnce()` drives the same state machine one step at a time. And
+   * `job.split(results, customIds)` separates a partial batch into landed /
+   * failed / expired mapped by `custom_id`, with `job.retryFailed(resubmit)`
+   * resubmitting only the failed subset, idempotently (#180).
+   *
+   * Duck-typed by default against the OpenAI/Anthropic batch shape; pass
+   * `poll` / `cancel` / `resultOf` / `succeeded` / `expired` callables for a
+   * provider whose handle looks different.
+   */
+  batch(model: string, opts: BatchJobOptions = {}): BatchJob {
+    return new BatchJob(this, model, opts);
+  }
+
+  /** @internal Report a deadline-guard outcome down the existing #101 path.
+   *
+   * The deadline guard is a shouldBatch-style prediction carried out: when it
+   * falls back, the outcome is the server's `run_sync` case ("batching would
+   * have missed"). #101 already carries exactly that — a completion measurement
+   * bearing `acted_verdict` and `deadline_s`, which the server judges against
+   * its own measured duration and rolls into `/v1/accuracy`. So we seed the same
+   * per-model advice slot `shouldBatch` writes and emit a completion through the
+   * SAME `track()` path — no second reporter, no new route.
+   *
+   * A completion in time carries `acted_verdict=true` (the batch held the
+   * deadline); a fallback carries `false`. Both sides are reported, which is
+   * what keeps the accuracy number honest. Percentiles are omitted, not invented
+   * as zero (rule #30): the guard did not quote a p90. */
+  _recordJobOutcome(model: string, provider: string, actedVerdict: boolean,
+                    deadlineS: number | null): void {
+    this.adviceByModel.set(model, {
+      acted_verdict: actedVerdict,
+      deadline_s: deadlineS,
+      quoted_p50_s: null,
+      quoted_p90_s: null,
+    });
+    // track() closes the measurement onto the background/fail-open path exactly
+    // as should_batch's advice would: the completion carries acted_verdict +
+    // deadline_s and rides the same submission thread as any other track(). We
+    // do NOT await delivery — a lost telemetry call must never make the caller's
+    // result() wait, and the test drives it to the wire with bw.flush().
+    this.track(model, { provider, mode: 'batch' }).done();
   }
 
   /* ------------------------------------------------------------- spool */
@@ -726,3 +842,9 @@ export function track(model: string, opts: TrackOptions = {}): Tracking {
 }
 
 export { Spool } from './spool.ts';
+export {
+  BatchJob, BatchJobError, BatchResult, PollState, defaultPoll,
+} from './job.ts';
+export type {
+  BatchJobOptions, BatchHooks, CreateFn, Handle, ResultLine,
+} from './job.ts';
